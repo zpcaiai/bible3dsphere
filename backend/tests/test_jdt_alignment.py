@@ -19,6 +19,36 @@ def payload():
             'alignment':{'characters':['你','好'], 'character_start_times_seconds':[0,0.2], 'character_end_times_seconds':[0.2,0.4]}}
 
 
+def normalized_payload():
+    data = payload()
+    data['normalized_alignment'] = {'characters':['Ni','Hao'],
+        'character_start_times_seconds':[0,0.2], 'character_end_times_seconds':[0.2,0.4]}
+    return data
+
+
+def test_original_characters_are_retained_when_provider_normalizes_to_pinyin():
+    data = normalized_payload()
+    result = parse_timed_audio(data)
+    assert result['timing']['characters'] == ['Ni','Hao']
+    assert result['timing']['normalization'] == 'PROVIDER_NORMALIZED'
+    assert result['originalTiming']['characters'] == ['你','好']
+    assert result['originalTiming']['starts'] == data['alignment']['character_start_times_seconds']
+    assert result['originalTiming']['ends'] == data['alignment']['character_end_times_seconds']
+    assert result['originalTiming']['normalization'] == 'PROVIDER_ORIGINAL'
+    assert result['originalTiming']['phonemeVisemes'] is False
+    del data['alignment']
+    assert parse_timed_audio(data)['originalTiming'] is None
+
+
+@pytest.mark.parametrize('field,value', [('characters',[]),
+    ('character_start_times_seconds',[0,float('nan')]),('character_end_times_seconds',[0.4,0.2])])
+def test_invalid_original_alignment_is_rejected_even_with_valid_normalization(field,value):
+    data = normalized_payload()
+    data['alignment'][field] = value
+    with pytest.raises(ValueError):
+        parse_timed_audio(data)
+
+
 def test_real_audio_decode_and_exact_provider_arrays_without_claiming_visemes():
     result = parse_timed_audio(payload())
     assert base64.b64decode(result['audioBase64']).startswith(b'ID3')

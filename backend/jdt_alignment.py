@@ -20,7 +20,18 @@ def parse_timed_audio(payload):
     if not 64 <= len(audio) <= MAX_AUDIO_BYTES:
         raise ValueError('invalid audio size')
     # Keep provider normalization explicit; do not invent phoneme timings from text.
-    alignment = payload.get('normalized_alignment') or payload.get('alignment')
+    normalized = payload.get('normalized_alignment')
+    original = payload.get('alignment')
+    timing = parse_alignment(normalized or original,
+                             'PROVIDER_NORMALIZED' if normalized else 'PROVIDER_ORIGINAL')
+    original_timing = parse_alignment(original, 'PROVIDER_ORIGINAL') if original is not None else None
+    return {'audioBase64': encoded, 'contentType': 'audio/mpeg',
+            'audioSha256': hashlib.sha256(audio).hexdigest(),
+            'timing': timing, 'originalTiming': original_timing}
+
+
+def parse_alignment(alignment, normalization):
+    """Validate one provider-supplied array set; do not infer another alphabet."""
     if not isinstance(alignment, dict):
         raise ValueError('timing unavailable')
     characters = alignment.get('characters')
@@ -39,8 +50,6 @@ def parse_timed_audio(payload):
         if not 0 <= start <= end <= 600 or start < prior_start or end < prior_end:
             raise ValueError('invalid timing order')
         prior_start, prior_end = start, end
-    return {'audioBase64': encoded, 'contentType': 'audio/mpeg',
-            'audioSha256': hashlib.sha256(audio).hexdigest(),
-            'timing': {'kind': 'PROVIDER_CHARACTER_ALIGNMENT', 'phonemeVisemes': False,
-                       'characters': characters, 'starts': starts, 'ends': ends,
-                       'normalization': 'PROVIDER_NORMALIZED' if payload.get('normalized_alignment') else 'PROVIDER_ORIGINAL'}}
+    return {'kind': 'PROVIDER_CHARACTER_ALIGNMENT', 'phonemeVisemes': False,
+            'characters': characters, 'starts': starts, 'ends': ends,
+            'normalization': normalization}
