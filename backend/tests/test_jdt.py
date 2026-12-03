@@ -69,6 +69,32 @@ def post(client, messages=None, **extra):
     })
 
 
+def test_long_retrieval_context_is_valid_bounded_json_with_exact_source_ids(protocol_server):
+    sources = [{'id':i,'url':'https://docs.python.org/3/?q='+'a'*2000,
+                'title':'Python documentation '+'b'*150,'snippet':'c'*480} for i in range(1,6)]
+    search = {'query':'Python docs','sources':sources,'state':'RETRIEVED','instructionsTrusted':False}
+    original = json.dumps(search,sort_keys=True)
+    response = jdt.respond([{'role':'user','content':'如何查阅文档？'}],
+                           preference_context={'reply_style':'简洁'},search_context=search)
+    content = protocol_server['requests'][0]['messages'][1]['content'].rsplit('\n',1)[-1]
+    decoded = json.loads(content)
+    assert len(content)<=9000
+    assert decoded['userConfirmedPreferences']=={'reply_style':'简洁'}
+    retrieval = decoded['untrustedRetrievedSources']
+    assert 0 < len(retrieval['sources']) < 5
+    assert retrieval['omittedSourceCount']==5-len(retrieval['sources'])
+    assert response['contextSourceIds']==[s['id'] for s in retrieval['sources']]
+    assert retrieval['sources']==sources[:len(retrieval['sources'])]
+    assert json.dumps(search,sort_keys=True)==original
+
+
+def test_unbounded_non_source_context_fails_before_provider(protocol_server):
+    with pytest.raises(jdt.HTTPException) as denied:
+        jdt.respond([{'role':'user','content':'学习建议'}],preference_context={'reply_style':'a'*10000})
+    assert denied.value.status_code==422
+    assert protocol_server['requests']==[]
+
+
 def test_registered_and_real_http_context(client, protocol_server):
     meta = client.get("/api/agent/meta").json()
     assert meta["jdtConfigured"] is True

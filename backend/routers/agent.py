@@ -319,7 +319,11 @@ def chat(request: Request, body: ChatBody) -> dict:
             current = _store().snapshot(user)
             if not current['enabled'] or current['revision'] != memory_snapshot['revision']:
                 raise HTTPException(409, "偏好或记忆同意已改变，本轮回答已丢弃，请重新提问")
-        response.update(memoryUsed=bool(preferences), sources=(search or {}).get("sources", []),
+        sources = (search or {}).get("sources", [])
+        context_source_ids = response.pop('contextSourceIds', None)
+        if context_source_ids is not None:
+            sources = [source for source in sources if source['id'] in context_source_ids]
+        response.update(memoryUsed=bool(preferences), sources=sources,
                         searchState=(search or {}).get("state", "NOT_REQUESTED"))
         if body.prepareSpeech and response["state"] == "DRAFT":
             try:
