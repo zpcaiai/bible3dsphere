@@ -46,6 +46,17 @@ def test_missing_or_invalid_configuration_never_exports_credentials():
     assert 'private-dsn-canary' not in json.dumps(report)
 
 
+def test_livekit_endpoint_identity_is_exact_hashed_and_never_exports_credentials():
+    url = 'wss://owned-project.example.test'
+    report = inspect_runtime({'LIVEKIT_URL': url, 'LIVEKIT_API_KEY': 'private-key-canary',
+                              'LIVEKIT_API_SECRET': 'private-secret-canary'})
+    assert report['serviceIdentitySha256']['livekitUrl'] == digest(url)
+    assert inspect_runtime({})['serviceIdentitySha256']['livekitUrl'] is None
+    encoded = json.dumps(report)
+    assert all(value not in encoded for value in [url, 'private-key-canary', 'private-secret-canary'])
+    assert report['bindingState'] == 'NOT_ATTESTED' and report['runtimeAcceptance'] == 'NOT_RUN'
+
+
 def test_exec_preserves_original_process_and_exit_status_when_probe_is_unconfigured():
     root = Path(__file__).resolve().parents[2]
     env = {k: v for k, v in os.environ.items() if k not in ['DATABASE_URL', 'JDT_DATABASE_URL']}

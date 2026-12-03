@@ -26,6 +26,8 @@ def inspect_runtime(environ=None):
         'probePid': os.getpid(), 'sourceSha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         'spaceId': env.get('SPACE_ID'), 'connectionSource': source,
         'bindingState': 'NOT_ATTESTED', 'runtimeAcceptance': 'NOT_RUN',
+        'serviceIdentitySha256': {'livekitUrl': digest(env['LIVEKIT_URL'].strip())
+                                 if env.get('LIVEKIT_URL', '').strip() else None},
         'configurationPresent': {name: bool(env.get(name, '').strip()) for name in [
             'DEEPSEEK_API_KEY', 'ELEVENLABS_API_KEY', 'JDT_ELEVENLABS_VOICE_ID',
             'DEEPGRAM_API_KEY', 'VITE_DEEPGRAM_API_KEY', 'TAVILY_API_KEY',
