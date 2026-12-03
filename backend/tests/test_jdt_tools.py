@@ -16,6 +16,36 @@ def test_actual_decimal_calculation(expression, value):
     assert calculate(expression)["value"] == value
 
 
+@pytest.mark.parametrize('expression,value', [
+    ('0.12345678901234567890123456789', '0.12345678901234567890123456789'),
+    ('0.12345678901234567890123456789+0.00000000000000000000000000001', '0.1234567890123456789012345679'),
+    ('1_234.567_890_123_456_789', '1234.567890123456789'),
+    ('1.00000000000000000000000000001-1', '1E-29'),
+])
+def test_decimal_source_literals_keep_precision_before_arithmetic(expression,value):
+    assert calculate(expression)['value'] == value
+
+
+def test_exact_integer_forms_remain_supported():
+    assert calculate('0x10+0b11+0o7')['value'] == '26'
+
+
+@pytest.mark.parametrize('url', [
+    'https://127.1/private', 'https://0177.0.0.1/private',
+    'https://%31%32%37.0.0.1/private', 'https://１２７.０.０.１/private',
+    'https://127.0.0.1\\@docs.python.org/private', 'https://127.1./private',
+    'https://0x7f.0.0.1/private', 'https://2130706433/private',
+])
+def test_url_browser_private_address_aliases_never_become_search_sources(url):
+    assert public_https_url(url) is False
+
+
+@pytest.mark.parametrize('url', ['https://docs.python.org/3/', 'https://8.8.8.8/help',
+    'https://例子.测试/path', 'https://example.org/?next=127.0.0.1'])
+def test_url_browser_public_https_sources_remain_available(url):
+    assert public_https_url(url) is True
+
+
 @pytest.mark.parametrize("expression", ["__import__('os').system('id')", "a.b", "2**100000", "1/0", "[1]*100", "True", "1e99", "9"*161])
 def test_no_arbitrary_code_or_unbounded_arithmetic(expression):
     with pytest.raises(HTTPException):

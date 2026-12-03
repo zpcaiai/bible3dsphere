@@ -27,7 +27,8 @@ def calculate(expression):
 
         def evaluate(node):
             if isinstance(node, ast.Constant) and type(node.value) in (int, float):
-                result = Decimal(str(node.value))
+                literal = ast.get_source_segment(expression, node) if type(node.value) is float else str(node.value)
+                result = Decimal(literal)
             elif isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
                 value = evaluate(node.operand)
                 result = value if isinstance(node.op, ast.UAdd) else -value
@@ -56,24 +57,31 @@ def calculate(expression):
         with localcontext() as context:
             context.prec = 30
             value = evaluate(tree.body)
-        return {"expression": expression, "value": str(value.normalize()), "precision": 30}
+            return {"expression": expression, "value": str(value.normalize()), "precision": 30}
     except (SyntaxError, ValueError, DecimalException, OverflowError, RecursionError):
         raise HTTPException(422, "算式无效或超出安全计算范围") from None
 
 
 def public_https_url(value):
-    if not isinstance(value, str) or len(value) > 2048 or any(ord(c) <= 32 for c in value):
+    if not isinstance(value, str) or len(value) > 2048 or '\\' in value or any(ord(c) <= 32 for c in value):
         return False
     try:
         parsed = urlsplit(value)
-        host = (parsed.hostname or "").lower().rstrip(".")
+        host = (parsed.hostname or "").encode('idna').decode('ascii').lower().rstrip(".")
         if parsed.scheme != "https" or not host or parsed.username or parsed.password or parsed.port not in (None, 443):
+            return False
+        if '%' in host:
             return False
         if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
             return False
         try:
             address = ipaddress.ip_address(host)
         except ValueError:
+            # Browsers interpret numeric final labels as legacy IPv4, including
+            # octal, hex and shortened addresses. Do not treat them as DNS names.
+            last = host.rsplit('.', 1)[-1]
+            if last.isdecimal() or last.startswith('0x'):
+                return False
             return "." in host
         return address.is_global
     except (ValueError, TypeError):
