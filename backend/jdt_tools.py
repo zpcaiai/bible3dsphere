@@ -109,14 +109,16 @@ def search_web(query, *, client=None, api_key=None):
         if len(response.content) > 512000:
             raise ValueError("provider response bound")
         data = response.json()
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+            raise ValueError("invalid search response schema")
         sources = []
         seen = set()
-        for item in data.get("results", [])[:10]:
+        for item in data["results"][:10]:
             if not isinstance(item, dict):
                 continue
             url = item.get("url", "")
             title, content = item.get("title"), item.get("content")
-            if url in seen or not public_https_url(url) or not isinstance(title, str) or not isinstance(content, str):
+            if not public_https_url(url) or url in seen or not isinstance(title, str) or not isinstance(content, str):
                 continue
             seen.add(url)
             sources.append({"id": len(sources) + 1, "url": url, "title": title[:180], "snippet": content[:480]})

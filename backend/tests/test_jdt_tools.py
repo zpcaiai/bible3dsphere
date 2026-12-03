@@ -95,3 +95,34 @@ def test_search_does_not_export_sensitive_inputs_or_make_up_provider_results():
     with pytest.raises(HTTPException) as private:
         search_web("someone@example.test")
     assert private.value.status_code == 422
+
+
+@pytest.mark.parametrize('payload', [None, [], {}, {'results': None},
+                                      {'results': 'invalid'}, {'results': {}}])
+def test_invalid_search_response_schema_is_not_reported_as_no_results(payload):
+    with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(
+            200, content=json.dumps(payload), headers={'content-type': 'application/json'}))) as client:
+        with pytest.raises(HTTPException) as error:
+            search_web('Python documentation', client=client, api_key='protocol-fixture')
+    assert error.value.status_code == 502
+
+
+@pytest.mark.parametrize('invalid_url', [[], {}])
+def test_malformed_source_url_does_not_discard_other_valid_sources(invalid_url):
+    payload = {'results': [
+        {'url': invalid_url, 'title': 'Malformed', 'content': 'Discard this source'},
+        {'url': 'https://docs.python.org/3/', 'title': 'Python', 'content': 'Documentation'},
+    ]}
+    with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=payload))) as client:
+        result = search_web('Python documentation', client=client, api_key='protocol-fixture')
+    assert result['state'] == 'RETRIEVED'
+    assert result['sources'] == [{'id': 1, 'url': 'https://docs.python.org/3/',
+                                 'title': 'Python', 'snippet': 'Documentation'}]
+
+
+def test_valid_empty_search_response_remains_no_results():
+    with httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(
+            200, json={'results': []}))) as client:
+        result = search_web('Python documentation', client=client, api_key='protocol-fixture')
+    assert result['state'] == 'NO_RESULTS'
+    assert result['sources'] == []
