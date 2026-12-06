@@ -23,12 +23,28 @@ def purge(conn):
     return counts
 
 
+def run_cli(environ=None):
+    env = os.environ if environ is None else environ
+    raw_dsn = env.get('JDT_MAINTENANCE_DATABASE_URL', '')
+    dsn = raw_dsn.strip() if isinstance(raw_dsn, str) else ''
+    if not dsn or dsn.startswith(('your_', 'placeholder')):
+        print(json.dumps({'ok': False, 'state': 'MAINTENANCE_DSN_REQUIRED'}))
+        return 2
+    try:
+        with closing(psycopg2.connect(dsn, connect_timeout=10, application_name='xiaodi-expiry-maintenance')) as conn:
+            print(json.dumps(purge(conn)))
+            return 0
+    except PermissionError:
+        print(json.dumps({'ok': False, 'state': 'MAINTENANCE_ROLE_DENIED'}))
+        return 2
+    except (psycopg2.Error, ValueError, OSError):
+        # Never print raw connection strings, hosts or credentials in cron logs.
+        print(json.dumps({'ok': False, 'state': 'MAINTENANCE_CONNECTION_FAILED'}))
+        return 2
+
+
 def main():
-    dsn = os.getenv('JDT_MAINTENANCE_DATABASE_URL')
-    if not dsn:
-        raise SystemExit('JDT_MAINTENANCE_DATABASE_URL is required; application DATABASE_URL is not inherited')
-    with closing(psycopg2.connect(dsn)) as conn:
-        print(json.dumps(purge(conn)))
+    raise SystemExit(run_cli())
 
 
 if __name__ == '__main__':

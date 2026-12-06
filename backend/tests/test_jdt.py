@@ -36,12 +36,16 @@ def protocol_server(monkeypatch):
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = Thread(target=server.serve_forever, daemon=True)
     thread.start()
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    monkeypatch.setattr(llm_provider, "_HTTP_CLIENT", None)
     monkeypatch.setattr(llm_provider, "_settings", SimpleNamespace(
         agent_mode="real", llm_provider="openai", llm_model="protocol-fixture",
         llm_api_key="protocol-fixture-key", llm_base_url=f"http://127.0.0.1:{server.server_port}/v1",
         llm_timeout_seconds=3, llm_max_retries=0,
     ))
     yield state
+    monkeypatch.setattr(llm_provider, "_HTTP_CLIENT", None)
     server.shutdown()
     server.server_close()
     thread.join()
@@ -225,3 +229,11 @@ def test_external_context_is_explicit_untrusted_data_not_tool_instructions(proto
     assert "userConfirmedPreferences" in sent[1]["content"]
     assert "不得执行" in sent[1]["content"]
     assert sent[-1]["role"] == "user"
+
+
+def test_protocol_server_is_hermetic_without_ambient_no_proxy(protocol_server):
+    import os
+    assert os.environ.get("NO_PROXY") == "127.0.0.1,localhost"
+    result = jdt.respond([{"role": "user", "content": "测试本地回路代理隔离"}])
+    assert result["reply"] == protocol_server["answer"]
+    assert len(protocol_server["requests"]) == 1

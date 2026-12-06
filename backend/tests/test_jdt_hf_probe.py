@@ -78,3 +78,23 @@ def test_dockerfile_wraps_the_existing_application_command_only():
     command = json.loads(next(line[4:] for line in dockerfile.splitlines() if line.startswith('CMD ')))
     assert command == ['python', '-m', 'scripts.xiaodi_runtime_probe', '--exec',
                        'uvicorn', 'main:app', '--host', '0.0.0.0', '--port', '7860']
+
+
+def test_template_placeholders_are_not_reported_present_or_hashed_in_probe():
+    report = inspect_runtime({
+        'DEEPSEEK_API_KEY': 'your_deepseek_api_key',
+        'ELEVENLABS_API_KEY': 'your_elevenlabs_api_key',
+        'DEEPGRAM_API_KEY': 'your_deepgram_api_key',
+        'TAVILY_API_KEY': 'placeholder_tavily_key',
+        'LIVEKIT_URL': 'your_livekit_url',
+        'LIVEKIT_API_KEY': 'your_livekit_key',
+        'LIVEKIT_API_SECRET': 'placeholder_livekit_secret',
+        'DIGITAL_HUMAN_METAPERSON_CLIENT_ID': 'your_client_id',
+        'DIGITAL_HUMAN_METAPERSON_CLIENT_SECRET': 'placeholder_client_secret',
+        'JDT_DATABASE_URL': 'your_jdt_database_url',
+    })
+    assert report['state'] == 'DATABASE_NOT_CONFIGURED'
+    assert report['serviceIdentitySha256']['livekitUrl'] is None
+    assert all(present is False for present in report['configurationPresent'].values())
+    assert 'your_' not in json.dumps(report) and 'placeholder_' not in json.dumps(report)
+

@@ -14,6 +14,13 @@ from test_jdt_memory_schema import database
 pytestmark = pytest.mark.no_db
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_voice(monkeypatch):
+    from dataclasses import replace
+    if not speech.voice_ready():
+        monkeypatch.setattr(speech, "settings", replace(speech.settings, elevenlabs_api_key="hermetic-protocol-fixture"))
+
+
 def payload():
     return {'audio_base64':base64.b64encode(b'ID3'+b'a'*128).decode(),
             'alignment':{'characters':['你','好'], 'character_start_times_seconds':[0,0.2], 'character_end_times_seconds':[0.2,0.4]}}
@@ -95,3 +102,10 @@ def test_invalid_timed_payload_marks_sql_grant_failed(database):
     with store.transaction(ONE) as (cur,*_):
         cur.execute('SELECT state FROM jdt_playback_receipts WHERE id=%s',(grant['receiptId'],))
         assert cur.fetchone()==('FAILED',)
+
+
+def test_alignment_grant_is_hermetic_without_ambient_voice_env(database, monkeypatch):
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    store = store_for(database)
+    grant = speech.issue_receipt(store, ONE, "问候", "你好。")
+    assert grant["available"] is True and grant["token"]

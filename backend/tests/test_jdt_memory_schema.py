@@ -10,6 +10,14 @@ pytestmark = pytest.mark.no_db
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_voice(monkeypatch):
+    from dataclasses import replace
+    import jdt_speech
+    if not jdt_speech.voice_ready():
+        monkeypatch.setattr(jdt_speech, "settings", replace(jdt_speech.settings, elevenlabs_api_key="hermetic-protocol-fixture"))
+
+
 @pytest.fixture
 def database():
     # A task/CI-owned DSN is mandatory. Never inherit application DATABASE_URL.
@@ -104,3 +112,13 @@ def test_existing_account_erasure_discovers_and_purges_all_xiaodi_identity_rows(
         for table in ['jdt_memory_consent','jdt_memory_items','jdt_tool_audit','jdt_playback_receipts']:
             cur.execute(f'SELECT DISTINCT owner_email FROM {table}')
             assert cur.fetchall() == [('two@example.test',)]
+
+
+def test_erasure_grant_is_hermetic_without_ambient_voice_env(database, monkeypatch):
+    from jdt_memory import JdtMemoryStore
+    from jdt_speech import issue_receipt
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    connect, _ = database
+    store = JdtMemoryStore(connect, lambda c: c.close())
+    grant = issue_receipt(store, {"email": "one@example.test", "tenant_id": "tenant-one"}, "学习", "今天学习一个新概念。")
+    assert grant["available"] is True and grant["token"]

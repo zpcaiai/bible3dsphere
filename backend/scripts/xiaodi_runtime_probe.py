@@ -18,17 +18,23 @@ def digest(value):
     return hashlib.sha256(str(value).encode()).hexdigest() if value is not None else None
 
 
+def _configured_value(value):
+    text = (value or '').strip() if isinstance(value, str) else ''
+    return text if text and not text.startswith(('your_', 'placeholder')) else ''
+
+
 def inspect_runtime(environ=None):
     env = os.environ if environ is None else environ
-    source = 'JDT_DATABASE_URL' if env.get('JDT_DATABASE_URL', '').strip() else 'DATABASE_URL'
+    jdt_dsn = _configured_value(env.get('JDT_DATABASE_URL', ''))
+    source = 'JDT_DATABASE_URL' if jdt_dsn else 'DATABASE_URL'
+    livekit_url = _configured_value(env.get('LIVEKIT_URL', ''))
     report = {
         'schema': 'xiaodi-runtime-identity/v1', 'readOnly': True,
         'probePid': os.getpid(), 'sourceSha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         'spaceId': env.get('SPACE_ID'), 'connectionSource': source,
         'bindingState': 'NOT_ATTESTED', 'runtimeAcceptance': 'NOT_RUN',
-        'serviceIdentitySha256': {'livekitUrl': digest(env['LIVEKIT_URL'].strip())
-                                 if env.get('LIVEKIT_URL', '').strip() else None},
-        'configurationPresent': {name: bool(env.get(name, '').strip()) for name in [
+        'serviceIdentitySha256': {'livekitUrl': digest(livekit_url) if livekit_url else None},
+        'configurationPresent': {name: bool(_configured_value(env.get(name, ''))) for name in [
             'DEEPSEEK_API_KEY', 'ELEVENLABS_API_KEY', 'JDT_ELEVENLABS_VOICE_ID',
             'DEEPGRAM_API_KEY', 'VITE_DEEPGRAM_API_KEY', 'TAVILY_API_KEY',
             'LIVEKIT_URL', 'LIVEKIT_API_KEY', 'LIVEKIT_API_SECRET',
@@ -36,7 +42,7 @@ def inspect_runtime(environ=None):
             'DIGITAL_HUMAN_ASSET_MANIFEST_JSON',
         ]},
     }
-    dsn = env.get(source, '').strip()
+    dsn = jdt_dsn if source == 'JDT_DATABASE_URL' else _configured_value(env.get('DATABASE_URL', ''))
     if not dsn:
         return {**report, 'state': 'DATABASE_NOT_CONFIGURED'}
     conn = None

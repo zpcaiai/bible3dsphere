@@ -10,6 +10,14 @@ from test_jdt_memory_schema import database
 pytestmark = pytest.mark.no_db
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_voice(monkeypatch):
+    from dataclasses import replace
+    import jdt_speech
+    if not jdt_speech.voice_ready():
+        monkeypatch.setattr(jdt_speech, "settings", replace(jdt_speech.settings, elevenlabs_api_key="hermetic-protocol-fixture"))
+
+
 @pytest.fixture
 def client(database):
     connect, _ = database
@@ -83,3 +91,10 @@ def test_revocation_during_provider_request_discards_answer_and_prior_playback_g
     with pytest.raises(HTTPException) as denied:
         consume_receipt(store, user, token=grant['token'], text='今天学习新的知识。', confirmed=True)
     assert denied.value.status_code == 409
+
+
+def test_revocation_grant_is_hermetic_without_ambient_voice_env(client, monkeypatch):
+    from jdt_speech import issue_receipt
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    grant = issue_receipt(agent._store(), {"email": "one@example.test", "tenant_id": "tenant-one"}, "学习", "今天学习新的知识。")
+    assert grant["available"] is True and grant["token"]

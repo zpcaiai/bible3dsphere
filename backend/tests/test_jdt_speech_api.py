@@ -8,6 +8,14 @@ from jdt_speech import issue_receipt
 pytestmark = pytest.mark.no_db
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_voice(monkeypatch):
+    from dataclasses import replace
+    import jdt_speech
+    if not jdt_speech.voice_ready():
+        monkeypatch.setattr(jdt_speech, "settings", replace(jdt_speech.settings, elevenlabs_api_key="hermetic-protocol-fixture"))
+
+
 def test_runtime_requires_auth_and_observes_actual_schema(client, monkeypatch):
     monkeypatch.delenv("LIVEKIT_URL", raising=False)
     assert client.get('/api/agent/jdt/runtime').status_code == 401
@@ -152,3 +160,10 @@ def test_plain_text_skips_privileged_database_and_speech_preparation(client, dat
     with admin.cursor() as cur:
         cur.execute('SELECT count(*) FROM jdt_playback_receipts')
         assert cur.fetchone()[0] == 0
+
+
+def test_speech_route_is_hermetic_without_ambient_voice_env(client, monkeypatch):
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    user = {"email": "one@example.test", "tenant_id": "tenant-one"}
+    receipt = issue_receipt(agent._store(), user, "聊聊学习", "今天一起学习一个新概念。")
+    assert receipt["available"] is True and receipt["token"]
