@@ -37,6 +37,7 @@ from readiness_diagnostics import request_trace as _readiness_request, stage as 
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import RedirectResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
+from psycopg2.extras import RealDictCursor
 from typing import List
 
 # 安全中间件
@@ -170,7 +171,7 @@ def _extract_host(value: str) -> str:
         if v and '://' not in v:
             v = 'https://' + v
         return (_up.urlparse(v).hostname or '').lower()
-    except Exception:
+    except ValueError:
         return ''
 
 _ALLOWED_FRONTEND_HOSTS = set()
@@ -4527,8 +4528,44 @@ def _revoke_user_sessions(email: str) -> None:
             del _SESSION_STORE[t]
 
 
-def _is_admin(email: str) -> bool:
-    """Check if a user has admin role (cached 5 min)."""
+def _is_current_admin(cursor: RealDictCursor, email: str) -> bool:
+    """Lock current authority in the caller transaction; never consult the cache."""
+    if not email:
+        return False
+    cursor.execute(
+        "SELECT id,email,is_admin FROM users WHERE LOWER(email)=LOWER(%s) "
+        "AND NOT COALESCE(is_banned,FALSE) ORDER BY email LIMIT 2 FOR SHARE NOWAIT",
+        (email,),
+    )
+    accounts = cursor.fetchall()
+    if len(accounts) != 1:
+        return False
+    account = accounts[0]
+    cursor.execute(
+        "SELECT status FROM account_deletion_requests WHERE user_id=%s LIMIT 2 FOR SHARE NOWAIT",
+        (account["id"],),
+    )
+    deletions = cursor.fetchall()
+    if len(deletions) > 1 or any(row["status"] not in {"pending_review", "cancelled"} for row in deletions):
+        return False
+    cursor.execute(
+        "SELECT role FROM user_roles WHERE LOWER(email)=LOWER(%s) "
+        "ORDER BY email LIMIT 2 FOR SHARE NOWAIT", (account["email"],),
+    )
+    roles = cursor.fetchall()
+    if len(roles) > 1:
+        return False
+    return (
+        account["is_admin"] is True
+        or bool(roles and roles[0]["role"] == "admin")
+        or account["email"].strip().lower() in ADMIN_EMAILS
+    )
+
+
+def _is_admin(email: str, *, cursor: RealDictCursor | None = None) -> bool:
+    """Use cached roles by default or current locked authority with a caller cursor."""
+    if cursor is not None:
+        return _is_current_admin(cursor, email)
     if not email:
         return False
     if email.strip().lower() in ADMIN_EMAILS:

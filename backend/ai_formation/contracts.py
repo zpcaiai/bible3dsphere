@@ -136,12 +136,15 @@ class CurriculumDraftV1(StrictModel):
     auto_publish_allowed: Literal[False] = False
 
 
+ScenarioChoice = Literal["observe", "pause", "seek_help", "repair", "skip", "complete", "safety_interrupt"]
+
+
 class ScenarioSessionV1(StrictModel):
     version: Literal["1.0.0"] = "1.0.0"
     scenario_id: str = Field(min_length=3, max_length=100)
     scenario_version: str = Field(min_length=1, max_length=30)
     current_node_id: str = Field(min_length=1, max_length=100)
-    choice_ids: list[str] = Field(default_factory=list, max_length=40)
+    choice_ids: list[ScenarioChoice] = Field(default_factory=list, max_length=40)
     status: Literal["active", "paused", "completed", "safety_interrupted"]
     raw_free_text_persisted: Literal[False] = False
     personality_profile_generated: Literal[False] = False
@@ -181,7 +184,7 @@ class ScenarioStartRequest(StrictModel):
 
 
 class ScenarioChoiceRequest(StrictModel):
-    choice: Literal["observe", "pause", "seek_help", "repair", "skip", "complete", "safety_interrupt"]
+    choice: ScenarioChoice
     expected_revision: int = Field(ge=1)
 
 

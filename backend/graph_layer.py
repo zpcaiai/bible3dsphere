@@ -1363,6 +1363,12 @@ def seed_patterns_to_postgres(db_pool):
     """
     Seed canonical patterns and principles into the Postgres graph schema.
     Creates nodes and edges for all PATTERN_SUBGRAPHS under a '__system__' user.
+
+    Requires the existing transactional pool and composite node uniqueness. Fixed
+    SQL operations retain their original order in transport pages of at most 128.
+    Edge IDs are read from persisted composite keys, assuming no key-rewriting
+    triggers. Transaction-stable NOW() semantics are retained; statement_timestamp
+    equality across the former separate wire commands is not promised.
     """
     if db_pool is None:
         return {"nodes": 0, "edges": 0}
@@ -1372,35 +1378,47 @@ def seed_patterns_to_postgres(db_pool):
     node_count = edge_count = 0
     try:
         with conn.cursor() as cur:
-            def upsert_node(node_type: str, name: str, props: Dict[str, Any]) -> str:
-                nonlocal node_count
-                cur.execute(
-                    """
-                    INSERT INTO mvfe_graph_nodes (user_id, node_type, node_name, properties)
-                    VALUES (%s, %s, %s, %s)
-                    ON CONFLICT (user_id, node_type, node_name) DO UPDATE
-                    SET properties=mvfe_graph_nodes.properties || EXCLUDED.properties,
-                        updated_at=NOW()
-                    RETURNING id
-                    """,
-                    (user_id, node_type, name, json.dumps(props)),
-                )
-                node_count += 1
-                return str(cur.fetchone()[0])
+            # These are ordered SQL operation plans, not a persistence cache. In
+            # particular, repeated keys must execute every original JSONB merge.
+            operations = []
+            node_sql = """
+                INSERT INTO mvfe_graph_nodes (user_id, node_type, node_name, properties)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (user_id, node_type, node_name) DO UPDATE
+                SET properties=mvfe_graph_nodes.properties || EXCLUDED.properties,
+                    updated_at=NOW()
+                RETURNING id
+                """
+            edge_sql = """
+                INSERT INTO mvfe_graph_edges
+                    (user_id, source_id, target_id, edge_type, properties)
+                VALUES (
+                    %s,
+                    (SELECT id FROM mvfe_graph_nodes
+                     WHERE user_id=%s AND node_type=%s AND node_name=%s),
+                    (SELECT id FROM mvfe_graph_nodes
+                     WHERE user_id=%s AND node_type=%s AND node_name=%s),
+                    %s, %s)
+                ON CONFLICT (user_id, source_id, target_id, edge_type) DO UPDATE
+                SET properties=mvfe_graph_edges.properties || EXCLUDED.properties,
+                    updated_at=NOW()
+                """
 
-            def upsert_edge(source_id: str, target_id: str, edge_type: str, props: Dict[str, Any]) -> None:
+            def upsert_node(node_type: str, name: str, props: Dict[str, Any]) -> Tuple[str, str]:
+                nonlocal node_count
+                operations.append((node_sql, (user_id, node_type, name, json.dumps(props))))
+                node_count += 1
+                return node_type, name
+
+            def upsert_edge(source_key: Tuple[str, str], target_key: Tuple[str, str],
+                            edge_type: str, props: Dict[str, Any]) -> None:
                 nonlocal edge_count
-                cur.execute(
-                    """
-                    INSERT INTO mvfe_graph_edges
-                        (user_id, source_id, target_id, edge_type, properties)
-                    VALUES (%s, %s::uuid, %s::uuid, %s, %s)
-                    ON CONFLICT (user_id, source_id, target_id, edge_type) DO UPDATE
-                    SET properties=mvfe_graph_edges.properties || EXCLUDED.properties,
-                        updated_at=NOW()
-                    """,
-                    (user_id, source_id, target_id, edge_type, json.dumps(props)),
-                )
+                # Scalar lookups return actual persisted UUIDs; a missing node
+                # becomes NULL and the existing NOT NULL constraint rejects it.
+                operations.append((edge_sql, (
+                    user_id, user_id, source_key[0], source_key[1],
+                    user_id, target_key[0], target_key[1], edge_type, json.dumps(props),
+                )))
                 edge_count += 1
 
             for sg in PATTERN_SUBGRAPHS:
@@ -1433,6 +1451,12 @@ def seed_patterns_to_postgres(db_pool):
                 for source, target in sg.influences_edges:
                     if source in p_ids and target in m_ids:
                         upsert_edge(p_ids[source], m_ids[target], "INFLUENCES", edge_props)
+            # psycopg2's native adaptation quotes values before joining only the
+            # two fixed templates. Each page preserves node/edge interleaving,
+            # including duplicate-key upserts and trigger-visible write order.
+            for offset in range(0, len(operations), 128):
+                page = operations[offset:offset + 128]
+                cur.execute(b";".join(cur.mogrify(query, args) for query, args in page))
         conn.commit()
         logger.info("[graph] seeded canonical PostgreSQL graph nodes=%s edges=%s", node_count, edge_count)
         return {"nodes": node_count, "edges": edge_count}

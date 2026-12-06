@@ -20,6 +20,7 @@ import uuid
 from fastapi import FastAPI, HTTPException, Request, Response
 import httpx
 import psycopg2
+from psycopg2.extras import RealDictCursor
 import pytest
 import uvicorn
 
@@ -56,6 +57,7 @@ def service():
                              if f'CREATE TABLE IF NOT EXISTS {table} (' in sql))
         cur.execute('ALTER TABLE users ADD COLUMN is_admin BOOLEAN DEFAULT FALSE')
         cur.execute('ALTER TABLE users ADD COLUMN is_banned BOOLEAN DEFAULT FALSE')
+        cur.execute((root / 'migrations/0246_account_deletion_requests.sql').read_text())
 
     names = {'_get_user', '_get_user_by_email', '_create_user', '_make_session',
              '_get_session_user', '_set_session_cookie', '_clear_session_cookie',
@@ -66,7 +68,7 @@ def service():
              if isinstance(node, ast.FunctionDef) and node.name in names]
     assert {node.name for node in nodes} == names
     namespace = {
-        'HTTPException': HTTPException,
+        'HTTPException': HTTPException, 'RealDictCursor': RealDictCursor,
         'Request': Request, 'Response': Response, 'json': json, 'secrets': secrets,
         'random': random, 'time': time, 'ipaddress': ipaddress,
         '_SESSION_LOCK': threading.Lock(), '_SESSION_STORE': {},
@@ -117,6 +119,36 @@ def service():
     thread.join(timeout=10)
     listener.close()
     assert not thread.is_alive()
+
+
+def test_native_fixture_has_session_lifecycle_dependency(service):
+    """The normal auth environment must include its real relational dependency."""
+    _, database, _ = service
+    with database() as conn, conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('account_deletion_requests')::oid, "
+                    "'users'::regclass::oid, pg_backend_pid(), current_schema()")
+        relation, users, backend_pid, schema = cur.fetchone()
+        assert relation is not None, "Session lifecycle dependency is absent from the fixture"
+        assert backend_pid > 0 and schema.startswith('native_auth_')
+        cur.execute("SELECT attname,atttypid::regtype::text,attnotnull "
+                    "FROM pg_attribute WHERE attrelid=%s AND attnum>0 AND NOT attisdropped",
+                    (relation,))
+        columns = {name: (kind, required) for name, kind, required in cur.fetchall()}
+        assert columns['user_id'] == ('bigint', True)
+        assert columns['status'] == ('text', True)
+        assert columns['id'] == ('uuid', True)
+        cur.execute("SELECT confrelid,confdeltype FROM pg_constraint "
+                    "WHERE conrelid=%s AND contype='f'", (relation,))
+        assert cur.fetchall() == [(users, 'c')]
+        cur.execute("SELECT pg_get_expr(d.adbin,d.adrelid) FROM pg_attrdef d "
+                    "JOIN pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum "
+                    "WHERE d.adrelid=%s AND a.attname='status'", (relation,))
+        assert cur.fetchone()[0] == "'pending_review'::text"
+        print('NATIVE_AUTH_FIXTURE_SCHEMA ' + json.dumps({
+            'backend_pid': backend_pid, 'schema': schema,
+            'request_relation_oid': relation, 'users_relation_oid': users,
+            'scope': 'SCHEMA_DEPENDENCY_ONLY_NOT_DELETION_OR_AUTH_ERROR_QUALIFICATION',
+        }), flush=True)
 
 
 def register(client, transport=None, headers=None):
