@@ -18,21 +18,28 @@ ORIGIN = 'https://metaperson.avatarsdk.com'
 TOKEN_URL = 'https://metaperson-api.avatarsdk.com/o/token/'
 
 
+def _configured_secret(value):
+    text = (value or '').strip()
+    return text if text and not text.startswith(('your_', 'placeholder')) else ''
+
+
 def runtime_config(environ=None):
     """Return public, fail-closed configuration; no credentials or bearer token."""
+    env = os.environ if environ is None else environ
+    expected_digest = profile_digest(environ=environ)
     result = {'configured': False, 'state': 'NOT_CONFIGURED',
               'mode': 'raw_stream', 'runtimeVerified': False,
               'lipSyncKind': 'PROVIDER_AUDIO_DRIVEN', 'phonemeVisemes': False,
-              'voiceProfileSha256': profile_digest()}
-    env = os.environ if environ is None else environ
-    client_id = env.get('DIGITAL_HUMAN_METAPERSON_CLIENT_ID', '').strip()
-    secret = env.get('DIGITAL_HUMAN_METAPERSON_CLIENT_SECRET', '').strip()
-    embed = env.get('DIGITAL_HUMAN_LIVESPEAK_EMBED_URL', '').strip()
-    if not client_id or not secret or not embed or not voice_ready():
+              'voiceProfileSha256': expected_digest}
+    client_id = _configured_secret(env.get('DIGITAL_HUMAN_METAPERSON_CLIENT_ID', ''))
+    secret = _configured_secret(env.get('DIGITAL_HUMAN_METAPERSON_CLIENT_SECRET', ''))
+    embed = (env.get('DIGITAL_HUMAN_LIVESPEAK_EMBED_URL') or '').strip()
+    if not client_id or not secret or not embed or not voice_ready(environ=environ):
         return result
     try:
         parsed = urlsplit(embed)
-        allowed = {s.strip() for s in env.get('DIGITAL_HUMAN_LIVESPEAK_ALLOWED_ORIGINS', ORIGIN).split(',')}
+        raw_origins = (env.get('DIGITAL_HUMAN_LIVESPEAK_ALLOWED_ORIGINS') or '').strip() or ORIGIN
+        allowed = {s.strip() for s in raw_origins.split(',') if s.strip()}
         if (parsed.scheme != 'https' or parsed.netloc != 'metaperson.avatarsdk.com'
                 or parsed.path != '/livespeak/index.html' or parsed.fragment or ORIGIN not in allowed):
             return {**result, 'state': 'INVALID_PROVIDER_URL'}
@@ -45,9 +52,9 @@ def runtime_config(environ=None):
         asset = validated_characters(manifest).get('jdt')
         if not asset or asset.get('visemeBlendshapes') is not True:
             return {**result, 'state': 'ASSET_REVIEW_REQUIRED'}
-        profile = voice_profile()
+        profile = voice_profile(environ=environ)
         if (asset['voiceProvider'] != profile['provider'] or asset['voiceId'] != profile['voiceId']
-                or asset['voiceProfileSha256'] != profile_digest()):
+                or asset['voiceProfileSha256'] != expected_digest):
             return {**result, 'state': 'VOICE_REVIEW_MISMATCH'}
         if not public_https_url(asset['modelUrl']) or not public_https_url(asset['portraitUrl']):
             return {**result, 'state': 'INVALID_ASSET_URL'}
@@ -64,19 +71,23 @@ def runtime_config(environ=None):
         return {**result, 'state': 'INVALID_ASSET_MANIFEST'}
 
 
-async def mint_token(*, expected_voice_digest, client=None):
-    config = runtime_config()
+async def mint_token(*, expected_voice_digest, client=None, environ=None):
+    env = os.environ if environ is None else environ
+    config = runtime_config(environ=environ)
     if not config['configured']:
         raise HTTPException(503, '小迪口型播放服务或审核资产尚未配置')
     if expected_voice_digest != config['voiceProfileSha256']:
         raise HTTPException(409, '音色配置已变化，请重新连接口型播放')
+    client_id = _configured_secret(env.get('DIGITAL_HUMAN_METAPERSON_CLIENT_ID', ''))
+    secret = _configured_secret(env.get('DIGITAL_HUMAN_METAPERSON_CLIENT_SECRET', ''))
+    if not client_id or not secret:
+        raise HTTPException(503, '小迪口型播放服务或审核资产尚未配置')
     owned = client is None
     client = client or httpx.AsyncClient(timeout=8, follow_redirects=False)
     try:
         response = await client.post(
             TOKEN_URL,
-            auth=(os.environ['DIGITAL_HUMAN_METAPERSON_CLIENT_ID'].strip(),
-                  os.environ['DIGITAL_HUMAN_METAPERSON_CLIENT_SECRET'].strip()),
+            auth=(client_id, secret),
             data={'grant_type': 'client_credentials'},
         )
         response.raise_for_status()

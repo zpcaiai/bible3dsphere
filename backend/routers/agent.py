@@ -19,7 +19,7 @@ from core.ratelimit import limiter
 import jdt
 import jdt_avatar
 from core.deps import acquire_conn, release_conn
-from jdt_database import memory_store
+from jdt_database import DedicatedJdtConnections, memory_store
 from jdt_tools import TOOLS, execute_tool
 from jdt_speech import issue_receipt, synthesize_private, voice_profile, voice_ready
 
@@ -63,9 +63,33 @@ AGENTS = {
 }
 
 
+def _configured_secret(value: Any) -> bool:
+    text = (value or "").strip() if isinstance(value, str) else ""
+    return bool(text and not text.startswith(("your_", "placeholder")))
+
+
+def _livekit_ready() -> bool:
+    import os
+    from digital_human.livekit import runtime_configured
+    if not runtime_configured():
+        return False
+    if not all(_configured_secret(os.getenv(k)) for k in ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET")):
+        return False
+    try:
+        int(os.getenv("DIGITAL_HUMAN_LIVEKIT_TOKEN_TTL", "300"))
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def init_agent_router(*, get_session_user, get_db=None, release_db=None) -> None:
-    _state.update(get_session_user=get_session_user,
-                  memory_store=memory_store(get_db or acquire_conn, release_db or release_conn))
+    previous_store = _state.get("memory_store")
+    previous_source = getattr(getattr(previous_store, "get_db", None), "__self__", None)
+    next_store = memory_store(get_db or acquire_conn, release_db or release_conn)
+    _state.update(get_session_user=get_session_user, memory_store=next_store)
+    next_source = getattr(getattr(next_store, "get_db", None), "__self__", None)
+    if isinstance(previous_source, DedicatedJdtConnections) and previous_source is not next_source:
+        previous_source.close()
 
 
 def _user(request):
@@ -206,17 +230,16 @@ def jdt_runtime(request: Request) -> dict:
             database_ready = all(cur.fetchone())
     except HTTPException:
         database_ready = False
-    from digital_human.livekit import runtime_configured
     return {"databaseReady": database_ready,
             "voice": {"configured": voice_ready(), "profile": voice_profile(), "runtimeVerified": False,
                       "timingKind": "PROVIDER_CHARACTER_ALIGNMENT", "phonemeVisemes": False,
                       "reviewPolicy": "EXACT_ANSWER_PRIVATE_CONFIRMATION_OR_INDEPENDENT_REVIEW"},
-            "speechInput": {"uploadConfigured": bool(_settings.deepgram_api_key), "runtimeVerified": False},
-            "livekit": {"configured": runtime_configured(), "runtimeVerified": False, "turnPolicy": "HALF_DUPLEX"},
-            "search": {"configured": bool(os.getenv('TAVILY_API_KEY')), "runtimeVerified": False},
+            "speechInput": {"uploadConfigured": _configured_secret(getattr(_settings, "deepgram_api_key", "")), "runtimeVerified": False},
+            "livekit": {"configured": _livekit_ready(), "runtimeVerified": False, "turnPolicy": "HALF_DUPLEX"},
+            "search": {"configured": _configured_secret(os.getenv('TAVILY_API_KEY')), "runtimeVerified": False},
             "avatar": {"mode": "ORIGINAL_GLB_PREVIEW", "reviewState": "PREVIEW_ONLY",
                        "lipSync": jdt_avatar.runtime_config(),
-                       "metaPersonConfigured": bool(os.getenv('DIGITAL_HUMAN_METAPERSON_CLIENT_ID') and os.getenv('DIGITAL_HUMAN_METAPERSON_CLIENT_SECRET') and os.getenv('DIGITAL_HUMAN_LIVESPEAK_EMBED_URL'))}}
+                       "metaPersonConfigured": bool(_configured_secret(os.getenv('DIGITAL_HUMAN_METAPERSON_CLIENT_ID')) and _configured_secret(os.getenv('DIGITAL_HUMAN_METAPERSON_CLIENT_SECRET')) and _configured_secret(os.getenv('DIGITAL_HUMAN_LIVESPEAK_EMBED_URL')))}}
 
 
 @router.post("/jdt/avatar/token")
@@ -245,10 +268,13 @@ def jdt_livekit_token(request: Request, body: AudioConsentBody) -> dict:
     user = _user(request)
     if not body.audioConsent:
         raise HTTPException(403, "请先同意实时语音传输")
-    from digital_human.livekit import mint_token, runtime_configured
-    if not runtime_configured():
+    from digital_human.livekit import mint_token
+    if not _livekit_ready():
         raise HTTPException(503, "实时语音项目及转写 worker 尚未配置，可使用录音转写")
-    return mint_token(email=user["email"], session_id=str(uuid4()), character_id="jdt")
+    try:
+        return mint_token(email=user["email"], session_id=str(uuid4()), character_id="jdt")
+    except (RuntimeError, ValueError):
+        raise HTTPException(503, "实时语音项目配置无效或尚未就绪，可使用录音转写") from None
 
 
 @router.get("/jdt/memory")

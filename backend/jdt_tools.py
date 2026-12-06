@@ -94,8 +94,9 @@ def search_web(query, *, client=None, api_key=None):
     query = query.strip()
     if SENSITIVE.search(query) or triage(query)["riskLevel"] != "green":
         raise HTTPException(422, "检索仅接受公开关键词，请移除个人身份、健康或危机叙述")
-    key = api_key if api_key is not None else os.getenv("TAVILY_API_KEY", "")
-    if not key:
+    raw_key = api_key if api_key is not None else os.getenv("TAVILY_API_KEY", "")
+    key = raw_key.strip() if isinstance(raw_key, str) else ""
+    if not key or key.startswith(("your_", "placeholder")):
         raise HTTPException(503, "联网检索尚未配置")
     owned = client is None
     client = client or httpx.Client(timeout=12, follow_redirects=False)

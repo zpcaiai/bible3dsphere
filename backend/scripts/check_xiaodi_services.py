@@ -31,41 +31,57 @@ def _get(client, path, key):
         return {'state':'REQUEST_FAILED'}, None
 
 
+def _configured_value(value):
+    text = (value or '').strip()
+    return bool(text and not text.startswith(('your_', 'placeholder')))
+
+
 def check_services(*, client=None, environ=None, offline=False):
     env = os.environ if environ is None else environ
-    profile = voice_profile()
+    eleven_key = (
+        env.get('ELEVENLABS_API_KEY', '')
+        if environ is not None and 'ELEVENLABS_API_KEY' in env
+        else getattr(settings, 'elevenlabs_api_key', '')
+    )
+    deepgram_key = (
+        (env.get('DEEPGRAM_API_KEY') or env.get('VITE_DEEPGRAM_API_KEY') or '')
+        if environ is not None and ('DEEPGRAM_API_KEY' in env or 'VITE_DEEPGRAM_API_KEY' in env)
+        else getattr(settings, 'deepgram_api_key', '')
+    )
+    voice_env = env if environ is None else {**env, 'ELEVENLABS_API_KEY': eleven_key}
+    profile = voice_profile(environ=voice_env)
     report = {'schema':'xiaodi-service-preflight/v1', 'readOnly':True,
               'configurationIsAcceptance':False, 'chatConfigured':jdt.configured(),
-              'voice':{'configured':voice_ready(),'profile':profile,'voiceProfileSha256':profile_digest(),'exclusiveRightsVerified':False},
+              'voice':{'configured':voice_ready(environ=voice_env),'profile':profile,'voiceProfileSha256':profile_digest(environ=voice_env),'exclusiveRightsVerified':False},
               'precision':{'current':'PROVIDER_CHARACTER_ALIGNMENT_AND_AUDIO_ENERGY',
-                           'phonemeVisemesImplemented':False,'azureCredentialsPresent':bool(env.get('SPEECH_KEY') and env.get('SPEECH_REGION')),
+                           'phonemeVisemesImplemented':False,'azureCredentialsPresent':bool(_configured_value(env.get('SPEECH_KEY')) and _configured_value(env.get('SPEECH_REGION'))),
                            'azurePipelineIntegrated':False,'sameAudioAvatarIntegrated':True},
-              'uploadSttConfigured':bool(settings.deepgram_api_key),
-              'searchConfigured':bool(env.get('TAVILY_API_KEY'))}
+              'uploadSttConfigured':_configured_value(deepgram_key),
+              'searchConfigured':_configured_value(env.get('TAVILY_API_KEY'))}
     for name, fields in [('livekit',['LIVEKIT_URL','LIVEKIT_API_KEY','LIVEKIT_API_SECRET']),
                          ('metaPerson',['DIGITAL_HUMAN_METAPERSON_CLIENT_ID','DIGITAL_HUMAN_METAPERSON_CLIENT_SECRET','DIGITAL_HUMAN_LIVESPEAK_EMBED_URL'])]:
-        missing = [field for field in fields if not env.get(field,'').strip()]
+        missing = [field for field in fields if not _configured_value(env.get(field,''))]
         report[name] = {'configured':not missing,'missing':missing,'remoteRuntimeAcceptance':'NOT_RUN'}
     report['livekit']['workerReadyFlag'] = env.get('DIGITAL_HUMAN_LIVEKIT_AGENT_READY','').lower() in {'1','true','yes'}
     report['livekit']['turnPolicy'] = 'HALF_DUPLEX'
-    avatar = avatar_runtime(environ=env)
+    avatar = avatar_runtime(environ=voice_env)
     report['precision']['avatar'] = {key:avatar[key] for key in ['configured','state','mode','runtimeVerified','lipSyncKind','phonemeVisemes']}
     if offline:
         report['account'] = {'state':'NOT_CHECKED_OFFLINE'}
         report['voice']['accessCheck'] = {'state':'NOT_CHECKED_OFFLINE'}
         return report
-    if not settings.elevenlabs_api_key:
+    if not _configured_value(eleven_key):
         report['account'] = {'state':'UNCONFIGURED'}
         return report
     owned = client is None
     client = client or httpx.Client(timeout=12,follow_redirects=False)
     try:
-        status, subscription = _get(client,'/v1/user/subscription',settings.elevenlabs_api_key)
+        status, subscription = _get(client,'/v1/user/subscription',eleven_key.strip())
         report['account'] = status
         if subscription is not None:
             # Deliberately exclude invoices, billing identity, spend and provider payloads.
             report['account'].update({k:subscription.get(k) for k in ['tier','status','voice_slots_used','voice_limit','can_use_instant_voice_cloning','can_use_professional_voice_cloning']})
-        status, data = _get(client,'/v1/voices',settings.elevenlabs_api_key)
+        status, data = _get(client,'/v1/voices',eleven_key.strip())
         report['voice']['accessCheck'] = status
         if data is not None and isinstance(data.get('voices'),list):
             match = next((voice for voice in data['voices'] if isinstance(voice,dict) and voice.get('voice_id')==profile['voiceId']),None)

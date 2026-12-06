@@ -56,9 +56,10 @@ def real_provider():
     # Reuse them without altering AGENT_MODE for any other application feature.
     key = settings.deepseek_api_key or ""
     if key and not key.startswith(("your_", "test_", "placeholder")):
+        model = (os.getenv("JDT_DEEPSEEK_MODEL", "deepseek-flash") or "").strip() or "deepseek-flash"
         return OpenAICompatibleProvider(
             api_key=key, base_url="https://api.deepseek.com",
-            model=os.getenv("JDT_DEEPSEEK_MODEL", "deepseek-flash"), timeout=25, max_retries=0,
+            model=model, timeout=25, max_retries=0,
         )
     return None
 

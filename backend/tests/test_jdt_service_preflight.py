@@ -69,3 +69,50 @@ def test_offline_cli_writes_the_same_safe_report_without_provider_access(monkeyp
     assert report['readOnly'] is True
     assert report['account']['state']=='NOT_CHECKED_OFFLINE'
     assert 'offline-cli-private-key' not in emitted
+
+
+def test_template_placeholders_never_report_ready_or_trigger_provider_http(monkeypatch):
+    monkeypatch.setattr(preflight, 'settings', SimpleNamespace(
+        elevenlabs_api_key='your_elevenlabs_api_key',
+        deepgram_api_key='your_deepgram_api_key',
+    ))
+    def forbidden_client(*args, **kwargs):
+        raise AssertionError('Placeholder ElevenLabs key must never contact provider')
+    monkeypatch.setattr(preflight.httpx, 'Client', forbidden_client)
+    report = preflight.check_services(environ={
+        'ELEVENLABS_API_KEY': 'your_elevenlabs_api_key',
+        'DEEPGRAM_API_KEY': 'your_deepgram_api_key',
+        'TAVILY_API_KEY': 'your_tavily_api_key',
+        'LIVEKIT_URL': 'wss://livekit.example.test',
+        'LIVEKIT_API_KEY': 'your_livekit_key',
+        'LIVEKIT_API_SECRET': 'placeholder_secret',
+        'DIGITAL_HUMAN_METAPERSON_CLIENT_ID': 'your_client_id',
+        'DIGITAL_HUMAN_METAPERSON_CLIENT_SECRET': 'placeholder_secret',
+        'DIGITAL_HUMAN_LIVESPEAK_EMBED_URL': 'https://metaperson.avatarsdk.com/livespeak/index.html',
+    })
+    assert report['account'] == {'state': 'UNCONFIGURED'}
+    assert report['voice']['configured'] is False
+    assert report['uploadSttConfigured'] is False
+    assert report['searchConfigured'] is False
+    assert report['livekit']['configured'] is False
+    assert report['livekit']['missing'] == ['LIVEKIT_API_KEY', 'LIVEKIT_API_SECRET']
+    assert report['metaPerson']['configured'] is False
+    assert report['metaPerson']['missing'] == ['DIGITAL_HUMAN_METAPERSON_CLIENT_ID', 'DIGITAL_HUMAN_METAPERSON_CLIENT_SECRET']
+
+
+def test_preflight_threads_explicit_environ_voice_overrides_without_global_mutation(monkeypatch):
+    monkeypatch.setenv('JDT_ELEVENLABS_VOICE_ID', 'ambient_global_voice')
+    monkeypatch.setenv('JDT_VOICE_DISPLAY_NAME', '全局音色')
+    isolated = {
+        'ELEVENLABS_API_KEY': 'isolated-preflight-key',
+        'JDT_ELEVENLABS_VOICE_ID': 'isolated_preflight_voice',
+        'JDT_ELEVENLABS_MODEL': '',
+        'JDT_VOICE_DISPLAY_NAME': '小迪隔离预检',
+    }
+    report = preflight.check_services(environ=isolated, offline=True)
+    assert report['voice']['configured'] is True
+    assert report['voice']['profile']['voiceId'] == 'isolated_preflight_voice'
+    assert report['voice']['profile']['model'] == 'eleven_multilingual_v2'
+    assert report['voice']['profile']['name'] == '小迪隔离预检'
+    assert 'isolated-preflight-key' not in json.dumps(report)
+

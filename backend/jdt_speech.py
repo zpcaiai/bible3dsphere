@@ -27,12 +27,24 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def voice_profile():
-    override = os.getenv("JDT_ELEVENLABS_VOICE_ID", "").strip()
-    voice_id = override or settings.elevenlabs_voice_id
+def _configured_key(value):
+    key = (value or "").strip()
+    return bool(key and not key.startswith(("your_", "placeholder")))
+
+
+def voice_profile(environ=None):
+    env = os.environ if environ is None else environ
+    override = (env.get("JDT_ELEVENLABS_VOICE_ID") or "").strip()
+    default_voice = (
+        (env.get("ELEVENLABS_VOICE_ID") or "").strip() or "XrExE9yKIg1WjnnlVkGX"
+        if environ is not None and "ELEVENLABS_VOICE_ID" in env
+        else settings.elevenlabs_voice_id
+    )
+    voice_id = override or default_voice
     custom = bool(override) or voice_id != 'XrExE9yKIg1WjnnlVkGX'
-    model = os.getenv("JDT_ELEVENLABS_MODEL", "eleven_multilingual_v2").strip()
-    label = os.getenv('JDT_VOICE_DISPLAY_NAME', '').strip()[:40]
+    raw_model = env.get("JDT_ELEVENLABS_MODEL")
+    model = (raw_model.strip() if isinstance(raw_model, str) else "") or "eleven_multilingual_v2"
+    label = (env.get('JDT_VOICE_DISPLAY_NAME') or '').strip()[:40]
     return {"id": "xiaodi-configured-v1" if custom else "xiaodi-standard-v1",
             "name": label or ("小迪配置音色" if custom else "小迪标准音色"), "provider": "elevenlabs",
             "voiceId": voice_id, "model": model, "voiceKind": "CONFIGURED_VOICE" if custom else "PROVIDER_PRESET",
@@ -41,14 +53,20 @@ def voice_profile():
             "voiceSettings": {"stability": 0.6, "similarity_boost": 0.8, "style": 0.2, "speed": 0.96}}
 
 
-def voice_ready():
-    profile = voice_profile()
-    return bool(settings.elevenlabs_api_key and re.fullmatch(r"[A-Za-z0-9_-]{8,100}", profile["voiceId"] or "")
+def voice_ready(environ=None):
+    env = os.environ if environ is None else environ
+    api_key = (
+        env.get("ELEVENLABS_API_KEY", "")
+        if environ is not None and "ELEVENLABS_API_KEY" in env
+        else settings.elevenlabs_api_key
+    )
+    profile = voice_profile(environ=environ)
+    return bool(_configured_key(api_key) and re.fullmatch(r"[A-Za-z0-9_-]{8,100}", profile["voiceId"] or "")
                 and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", profile['model']))
 
 
-def profile_digest():
-    return digest(json.dumps(voice_profile(), sort_keys=True))
+def profile_digest(environ=None):
+    return digest(json.dumps(voice_profile(environ=environ), sort_keys=True))
 
 
 def owner_review_allowed(question, answer):

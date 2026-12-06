@@ -126,3 +126,15 @@ def test_valid_empty_search_response_remains_no_results():
         result = search_web('Python documentation', client=client, api_key='protocol-fixture')
     assert result['state'] == 'NO_RESULTS'
     assert result['sources'] == []
+
+
+@pytest.mark.parametrize('bad_key', ['', '   ', 'your_tavily_api_key', 'placeholder_tavily_key'])
+def test_whitespace_or_placeholder_search_keys_fail_closed_without_provider_http(monkeypatch, bad_key):
+    def forbidden_client(*args, **kwargs):
+        raise AssertionError('Unconfigured or placeholder search key must fail closed before HTTP')
+    monkeypatch.setattr('jdt_tools.httpx.Client', forbidden_client)
+    monkeypatch.setenv('TAVILY_API_KEY', bad_key)
+    with pytest.raises(HTTPException) as unconfigured:
+        search_web('Python documentation')
+    assert unconfigured.value.status_code == 503
+
