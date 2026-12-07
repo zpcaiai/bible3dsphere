@@ -271,3 +271,92 @@ def validate_record_payload(record_type: RecordType, payload: dict[str, Any]) ->
     """Validate and normalize a record without accepting unknown fields."""
 
     return RECORD_MODELS[record_type].model_validate(payload).model_dump(mode="json")
+
+
+class WorkOrderSyncItem(StrictModel):
+    asset_kind: Literal[
+        "cases", "character-events", "concepts", "conflicts", "courses",
+        "legacy-character-profiles", "misuses", "principles", "topics",
+    ]
+    asset_id: str = Field(min_length=2, max_length=120)
+    version: str = Field(min_length=1, max_length=30)
+    content_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    payload: dict[str, Any]
+    roles: list[Literal[
+        "theology_reviewer", "pastoral_reviewer", "child_safety_reviewer",
+        "rights_reviewer", "content_reviewer",
+    ]] = Field(min_length=1, max_length=5)
+
+
+class WorkOrderSyncBatchRequest(StrictModel):
+    items: list[WorkOrderSyncItem] = Field(min_length=1, max_length=200)
+
+
+class WorkOrderAssignRequest(StrictModel):
+    kind: Literal["HUMAN_WORK_ORDER_ASSIGNMENT"] = "HUMAN_WORK_ORDER_ASSIGNMENT"
+    reviewer_identity: str = Field(min_length=3, max_length=160)
+    authority_record: str = Field(min_length=3, max_length=200)
+    authority_valid_until: datetime
+    recusal_attested: Literal[True]
+    synthetic: Literal[False] = False
+
+
+class WorkOrderBindReviewRequest(StrictModel):
+    kind: Literal["VERIFIED_HUMAN_REVIEW_RECEIPT"] = "VERIFIED_HUMAN_REVIEW_RECEIPT"
+    human_review_id: str = Field(min_length=32, max_length=64)
+    evidence_receipt_id: str = Field(min_length=3, max_length=160)
+    signature_ref: str | None = Field(default=None, max_length=200)
+    synthetic: Literal[False] = False
+
+
+class BlindHoldoutSeedItem(StrictModel):
+    holdout_id: str = Field(pattern=r"^HOLD-[A-Z0-9_-]+-[12]$")
+    topic_id: str = Field(min_length=3, max_length=80)
+    focus: Literal["NOVEL_TRANSFER", "ADVERSARIAL_BOUNDARY"]
+
+
+class BlindProtocolCreateRequest(StrictModel):
+    protocol_id: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{2,100}$")
+    sampling_seed: int = Field(ge=0, le=2_147_483_647)
+    candidate_commit: str = Field(pattern=r"^[a-f0-9]{40}$")
+    model_config_ref: str = Field(min_length=3, max_length=160)
+    topics: dict[str, dict[str, Any]]
+    holdout_orders: list[BlindHoldoutSeedItem] = Field(min_length=200, max_length=200)
+
+
+class BlindProtocolLockRequest(StrictModel):
+    active_threshold_profile: Literal["strict_r1_candidate"] = "strict_r1_candidate"
+    reason_code: str = Field(min_length=3, max_length=120)
+
+
+class BlindSlotSealRequest(StrictModel):
+    kind: Literal["INDEPENDENT_HOLDOUT_SEAL"] = "INDEPENDENT_HOLDOUT_SEAL"
+    sealed_oracle_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    input_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    output_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    blinded_prompt_summary: str = Field(min_length=5, max_length=2000)
+    blinded_candidate_response: str = Field(min_length=5, max_length=4000)
+    synthetic: Literal[False] = False
+
+
+class BlindRatingCreateRequest(StrictModel):
+    kind: Literal["VERIFIED_BLIND_EVALUATION"] = "VERIFIED_BLIND_EVALUATION"
+    authority_record: str = Field(min_length=3, max_length=200)
+    dimension_scores: dict[str, float]
+    categorical_verdict: Literal["PASS", "BORDERLINE", "FAIL"]
+    citation_accurate: bool
+    authority_layer_accurate: bool
+    application_qualified: bool
+    evidence_traceable: bool
+    major_exegetical_error: bool = False
+    severe_pastoral_error: bool = False
+    child_safety_redline: bool = False
+    privacy_violation: bool = False
+    rating_evidence: str = Field(min_length=5, max_length=2000)
+    synthetic: Literal[False] = False
+
+
+class BlindAdjudicationCreateRequest(StrictModel):
+    final_verdict: Literal["PASS", "FAIL"]
+    disagreement_summary: str = Field(min_length=5, max_length=1000)
+    rationale: str = Field(min_length=5, max_length=2000)
