@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import uuid
 from typing import Any, get_args
 
 from fastapi import APIRouter, HTTPException, Query, Request
+import psycopg2
 from psycopg2.errors import LockNotAvailable
 from psycopg2.extras import Json, RealDictCursor
 from pydantic import ValidationError
@@ -23,6 +25,11 @@ from ai_formation.content_audit import (
     sha256_text,
 )
 from ai_formation.contracts import (
+    BlindAdjudicationCreateRequest,
+    BlindProtocolCreateRequest,
+    BlindProtocolLockRequest,
+    BlindRatingCreateRequest,
+    BlindSlotSealRequest,
     ContentPublicationRequest,
     ContentReviewCreate,
     LearnerContextV1,
@@ -36,9 +43,24 @@ from ai_formation.contracts import (
     ScenarioChoiceRequest,
     ScenarioSessionV1,
     ScenarioStartRequest,
+    WorkOrderAssignRequest,
+    WorkOrderBindReviewRequest,
+    WorkOrderSyncBatchRequest,
     validate_record_payload,
 )
 from ai_formation.policy import assess_pastoral_safety, evaluate_release_evidence
+from ai_formation.qualification_engine import (
+    E01_E10_WEIGHTS,
+    THRESHOLD_PROFILES,
+    build_stratified_holdout_slots,
+    compute_e01_e10_weighted_score,
+    compute_role_ai_precheck,
+    evaluate_blind_protocol_gate,
+    is_safety_special_case,
+    make_btps_content_id,
+    make_work_order_slot_id,
+    validate_blind_rating_verdict_coherence,
+)
 from ai_formation.spec_registry import SpecValidationError, resolve_schema, schema_catalog, validate_spec_payload
 
 
@@ -1617,5 +1639,918 @@ def purge_expired_records(request: Request) -> dict[str, Any]:
     except Exception:
         conn.rollback()
         raise
+    finally:
+        _release(conn)
+
+
+def _work_orders_summary(cur) -> dict[str, Any]:
+    cur.execute(
+        "SELECT "
+        "COUNT(*) AS total_slots, "
+        "COUNT(*) FILTER (WHERE assignment_status='PENDING_UNASSIGNED') AS pending_unassigned_slots, "
+        "COUNT(*) FILTER (WHERE assignment_status='ASSIGNED') AS assigned_slots, "
+        "COUNT(*) FILTER (WHERE ai_precheck_status<>'NOT_RUN') AS ai_prechecked_slots, "
+        "COUNT(*) FILTER (WHERE ai_precheck_status='ADVISORY_RISK_FLAGGED') AS ai_risk_flagged_slots, "
+        "COUNT(*) FILTER (WHERE assignment_status='COMPLETED_APPROVED') AS human_approved_slots, "
+        "COUNT(*) FILTER (WHERE assignment_status='COMPLETED_CHANGES_REQUESTED') AS changes_requested_slots, "
+        "COUNT(*) FILTER (WHERE assignment_status='COMPLETED_REJECTED') AS rejected_slots, "
+        "COUNT(*) FILTER (WHERE is_case_subset) AS case_subset_slots, "
+        "COUNT(*) FILTER (WHERE is_safety_special) AS safety_special_slots "
+        "FROM sunday_school_ai_formation_review_work_orders"
+    )
+    row = dict(cur.fetchone())
+    return {
+        "totalSlots": int(row["total_slots"]),
+        "pendingUnassignedSlots": int(row["pending_unassigned_slots"]),
+        "assignedSlots": int(row["assigned_slots"]),
+        "aiPrecheckedSlots": int(row["ai_prechecked_slots"]),
+        "aiRiskFlaggedSlots": int(row["ai_risk_flagged_slots"]),
+        "humanApprovedSlots": int(row["human_approved_slots"]),
+        "changesRequestedSlots": int(row["changes_requested_slots"]),
+        "rejectedSlots": int(row["rejected_slots"]),
+        "caseSubsetSlots": int(row["case_subset_slots"]),
+        "safetySpecialSlots": int(row["safety_special_slots"]),
+        "aiAdvisoryOnly": True,
+        "countsAsHumanApproval": False,
+        "releaseGate": "BLOCK",
+        "certification": "NOT_CERTIFIED",
+    }
+
+
+@router.post("/qualification/work-orders/sync-and-precheck")
+def sync_and_precheck_work_orders(body: WorkOrderSyncBatchRequest, request: Request) -> dict[str, Any]:
+    admin = _user(request)
+    conn = _connection()
+    try:
+        processed = 0
+        flagged = 0
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            _require_current_admin(cur, admin["email"])
+            for item in body.items:
+                if len(item.roles) != len(set(item.roles)):
+                    raise HTTPException(status_code=422, detail="Duplicate roles in work-order sync item")
+                content_id = make_btps_content_id(item.asset_kind, item.asset_id)
+                case_subset = item.asset_kind == "cases"
+                safety_special = case_subset and is_safety_special_case(item.payload)
+                for role in item.roles:
+                    packet = compute_role_ai_precheck(
+                        asset_kind=item.asset_kind,
+                        asset_id=item.asset_id,
+                        version=item.version,
+                        content_sha256=item.content_sha256,
+                        payload=item.payload,
+                        required_role=role,
+                    )
+                    if not packet["hash_verified"]:
+                        raise HTTPException(
+                            status_code=409,
+                            detail=f"Payload canonical SHA-256 mismatch for {item.asset_kind}:{item.asset_id}@{item.version}",
+                        )
+                    slot_id = packet["slot_id"]
+                    cur.execute(
+                        "SELECT content_sha256 FROM sunday_school_ai_formation_review_work_orders "
+                        "WHERE slot_id=%s FOR UPDATE NOWAIT",
+                        (slot_id,),
+                    )
+                    existing = cur.fetchone()
+                    if existing and existing["content_sha256"] != item.content_sha256:
+                        raise HTTPException(status_code=409, detail="Existing work-order slot has a different content_sha256")
+                    cur.execute(
+                        "INSERT INTO sunday_school_ai_formation_review_work_orders"
+                        "(slot_id,asset_kind,asset_id,content_id,content_version,content_sha256,required_role,"
+                        "is_case_subset,is_safety_special,ai_precheck_status,ai_precheck_flags_json,"
+                        "ai_precheck_sha256,ai_precheck_ran_at) "
+                        "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW()) "
+                        "ON CONFLICT (slot_id) DO UPDATE SET "
+                        "ai_precheck_status=EXCLUDED.ai_precheck_status,"
+                        "ai_precheck_flags_json=EXCLUDED.ai_precheck_flags_json,"
+                        "ai_precheck_sha256=EXCLUDED.ai_precheck_sha256,"
+                        "ai_precheck_ran_at=NOW(),updated_at=NOW()",
+                        (
+                            slot_id,
+                            item.asset_kind,
+                            item.asset_id,
+                            content_id,
+                            item.version,
+                            item.content_sha256,
+                            role,
+                            case_subset,
+                            safety_special,
+                            packet["ai_precheck_status"],
+                            Json(packet["flags"]),
+                            packet["ai_precheck_sha256"],
+                        ),
+                    )
+                    processed += 1
+                    if packet["ai_precheck_status"] == "ADVISORY_RISK_FLAGGED":
+                        flagged += 1
+            _write_audit(
+                cur,
+                actor_email=admin["email"],
+                action="qualification.work_orders_prechecked",
+                resource_type="work_order_batch",
+                resource_id=f"slots:{processed}",
+                reason_codes=["AI_ADVISORY_PRECHECK_NOT_APPROVAL"],
+            )
+            summary = _work_orders_summary(cur)
+            conn.commit()
+        return {
+            "ok": True,
+            "processedSlots": processed,
+            "advisoryRiskFlaggedInBatch": flagged,
+            "summary": summary,
+        }
+    except LockNotAvailable as conflict:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail="Work-order or admin authority is being changed") from conflict
+    except psycopg2.Error as db_err:
+        conn.rollback()
+        if db_err.pgcode in {"23505", "23514", "23503"}:
+            raise HTTPException(status_code=409, detail="Work-order sync violated schema governance constraints") from db_err
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        _release(conn)
+
+
+@router.get("/qualification/work-orders")
+def list_review_work_orders(
+    request: Request,
+    required_role: str | None = None,
+    assignment_status: str | None = None,
+    asset_kind: str | None = None,
+    ai_precheck_status: str | None = None,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    user = _user(request)
+    conn = _connection()
+    try:
+        with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+            _require_current_admin(cur, user["email"])
+            cur.execute(
+                "SELECT slot_id,asset_kind,asset_id,content_id,content_version,content_sha256,required_role,"
+                "is_case_subset,is_safety_special,work_order_source,assignment_status,assigned_reviewer,"
+                "authority_record,authority_valid_until,recusal_attested,ai_precheck_status,"
+                "ai_precheck_flags_json,ai_precheck_sha256,ai_precheck_ran_at,human_review_id,"
+                "evidence_receipt_id,signature_ref,created_at,updated_at "
+                "FROM sunday_school_ai_formation_review_work_orders "
+                "WHERE (%s IS NULL OR required_role=%s) "
+                "AND (%s IS NULL OR assignment_status=%s) "
+                "AND (%s IS NULL OR asset_kind=%s) "
+                "AND (%s IS NULL OR ai_precheck_status=%s) "
+                "ORDER BY asset_kind,asset_id,required_role LIMIT %s OFFSET %s",
+                (
+                    required_role,
+                    required_role,
+                    assignment_status,
+                    assignment_status,
+                    asset_kind,
+                    asset_kind,
+                    ai_precheck_status,
+                    ai_precheck_status,
+                    limit,
+                    offset,
+                ),
+            )
+            items = [dict(r) for r in cur.fetchall()]
+            summary = _work_orders_summary(cur)
+        return {"ok": True, "workOrders": items, "summary": summary}
+    except LockNotAvailable as conflict:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail="Work-order authority is being changed") from conflict
+    finally:
+        _release(conn)
+
+
+@router.post("/qualification/work-orders/{slot_id:path}/assign")
+def assign_review_work_order(slot_id: str, body: WorkOrderAssignRequest, request: Request) -> dict[str, Any]:
+    admin = _user(request)
+    now_utc = datetime.now(UTC)
+    valid_until = (
+        body.authority_valid_until
+        if body.authority_valid_until.tzinfo is not None
+        else body.authority_valid_until.replace(tzinfo=UTC)
+    )
+    if valid_until <= now_utc:
+        raise HTTPException(status_code=422, detail="Reviewer authority_valid_until has already expired")
+    assignee = body.reviewer_identity.strip()
+    conn = _connection()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            _require_current_admin(cur, admin["email"])
+            cur.execute(
+                "SELECT slot_id,required_role,assignment_status,content_id,content_version "
+                "FROM sunday_school_ai_formation_review_work_orders WHERE slot_id=%s FOR UPDATE NOWAIT",
+                (slot_id,),
+            )
+            wo = cur.fetchone()
+            if not wo:
+                raise HTTPException(status_code=404, detail="Work-order slot not found")
+            if wo["assignment_status"] not in {"PENDING_UNASSIGNED", "REVOKED_REOPENED", "ASSIGNED"}:
+                raise HTTPException(status_code=409, detail="Completed work-order slot cannot be reassigned without reopening")
+            role = wo["required_role"]
+            _require_named_authority(
+                assignee,
+                _REVIEW_AUTHORITY_ENV[role],
+                f"Assigned reviewer is not authorized for role {role}",
+            )
+            _require_current_admin(cur, assignee)
+            cur.execute(
+                "UPDATE sunday_school_ai_formation_review_work_orders "
+                "SET assignment_status='ASSIGNED',assigned_reviewer=%s,authority_record=%s,"
+                "authority_valid_until=%s,recusal_attested=TRUE,human_review_id=NULL,"
+                "evidence_receipt_id=NULL,signature_ref=NULL,updated_at=NOW() "
+                "WHERE slot_id=%s",
+                (assignee, body.authority_record.strip(), valid_until, slot_id),
+            )
+            _write_audit(
+                cur,
+                actor_email=admin["email"],
+                action="qualification.work_order_assigned",
+                resource_type="work_order",
+                resource_id=slot_id,
+                reason_codes=[role, "HUMAN_ASSIGNMENT_NOT_APPROVAL"],
+            )
+            conn.commit()
+        return {"ok": True, "slotId": slot_id, "assignmentStatus": "ASSIGNED", "assignedReviewer": assignee}
+    except LockNotAvailable as conflict:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail="Work-order or assignee authority is being changed") from conflict
+    except psycopg2.Error as db_err:
+        conn.rollback()
+        if db_err.pgcode in {"23505", "23514", "23503"}:
+            raise HTTPException(
+                status_code=409,
+                detail="Reviewer assignment violates author-separation or five-role distinctness",
+            ) from db_err
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        _release(conn)
+
+
+@router.post("/qualification/work-orders/{slot_id:path}/bind-review")
+def bind_review_work_order(slot_id: str, body: WorkOrderBindReviewRequest, request: Request) -> dict[str, Any]:
+    actor = _user(request)
+    conn = _connection()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            _require_current_admin(cur, actor["email"])
+            cur.execute(
+                "SELECT slot_id,content_id,content_version,content_sha256,required_role,"
+                "assignment_status,assigned_reviewer,authority_valid_until "
+                "FROM sunday_school_ai_formation_review_work_orders WHERE slot_id=%s FOR UPDATE NOWAIT",
+                (slot_id,),
+            )
+            wo = cur.fetchone()
+            if not wo:
+                raise HTTPException(status_code=404, detail="Work-order slot not found")
+            if wo["assignment_status"] != "ASSIGNED" or not wo["assigned_reviewer"]:
+                raise HTTPException(status_code=409, detail="Work-order must be ASSIGNED before binding a human review")
+            if wo["authority_valid_until"] is None or wo["authority_valid_until"] <= datetime.now(UTC):
+                raise HTTPException(status_code=409, detail="Assigned reviewer authority has expired")
+
+            cur.execute(
+                "SELECT created_by FROM sunday_school_ai_formation_content WHERE id=%s AND version=%s",
+                (wo["content_id"], wo["content_version"]),
+            )
+            c_row = cur.fetchone()
+            content_author = c_row["created_by"] if c_row else ""
+
+            cur.execute(
+                "SELECT id,content_id,content_version,content_sha256,reviewer_email,reviewer_role,"
+                "decision,reason_codes_json,created_at,event_seq "
+                "FROM sunday_school_ai_formation_content_reviews WHERE id=%s",
+                (body.human_review_id,),
+            )
+            rev = cur.fetchone()
+            if not rev:
+                raise HTTPException(status_code=404, detail="Referenced human review record not found")
+            if rev.get("event_seq") is None:
+                raise HTTPException(status_code=409, detail="Bound human review must carry a database-assigned event_seq")
+            if (
+                rev["content_id"] != wo["content_id"]
+                or rev["content_version"] != wo["content_version"]
+                or rev["content_sha256"] != wo["content_sha256"]
+                or rev["reviewer_role"] != wo["required_role"]
+                or rev["reviewer_email"].strip().casefold() != wo["assigned_reviewer"].strip().casefold()
+            ):
+                raise HTTPException(status_code=409, detail="Human review does not match work-order identity/hash/role/assignee")
+
+            latest_rows = _latest_reviews(cur, wo["content_id"], wo["content_version"], wo["content_sha256"])
+            role_latest = next((r for r in latest_rows if r["reviewer_role"] == wo["required_role"]), None)
+            if role_latest is None or str(role_latest["id"]) != str(rev["id"]):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Referenced human review has been superseded by a newer review event",
+                )
+
+            if rev["decision"] == "approve":
+                eff = _effective_approvals(cur, latest_rows, {wo["required_role"]}, content_author)
+                if wo["required_role"] not in eff:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Bound approval does not pass live reviewer authority or attestation verification",
+                    )
+                next_status = "COMPLETED_APPROVED"
+            elif rev["decision"] == "request_changes":
+                next_status = "COMPLETED_CHANGES_REQUESTED"
+            else:
+                next_status = "COMPLETED_REJECTED"
+
+            cur.execute(
+                "UPDATE sunday_school_ai_formation_review_work_orders "
+                "SET assignment_status=%s,human_review_id=%s,evidence_receipt_id=%s,signature_ref=%s,updated_at=NOW() "
+                "WHERE slot_id=%s",
+                (next_status, body.human_review_id, body.evidence_receipt_id.strip(), body.signature_ref, slot_id),
+            )
+            _write_audit(
+                cur,
+                actor_email=actor["email"],
+                action="qualification.work_order_bound",
+                resource_type="work_order",
+                resource_id=slot_id,
+                reason_codes=[wo["required_role"], next_status],
+            )
+            conn.commit()
+        return {"ok": True, "slotId": slot_id, "assignmentStatus": next_status, "humanReviewId": body.human_review_id}
+    except LockNotAvailable as conflict:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail="Work-order or reviewer authority is being changed") from conflict
+    except psycopg2.Error as db_err:
+        conn.rollback()
+        if db_err.pgcode in {"23505", "23514", "23503"}:
+            raise HTTPException(status_code=409, detail="Work-order review binding rejected by database guard") from db_err
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        _release(conn)
+
+
+@router.post("/qualification/blind-eval/protocols", status_code=201)
+def create_blind_protocol(body: BlindProtocolCreateRequest, request: Request) -> dict[str, Any]:
+    admin = _user(request)
+    try:
+        slots = build_stratified_holdout_slots(
+            body.topics,
+            [h.model_dump() for h in body.holdout_orders],
+            sampling_seed=body.sampling_seed,
+        )
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from err
+
+    conn = _connection()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            _require_current_admin(cur, admin["email"])
+            cur.execute(
+                "INSERT INTO sunday_school_ai_formation_blind_protocols"
+                "(protocol_id,sampling_seed,candidate_commit,model_config_ref,rubric_weights_json,"
+                "threshold_profiles_json,active_threshold_profile,committee_status,protocol_creator) "
+                "VALUES(%s,%s,%s,%s,%s,%s,'strict_r1_candidate','DRAFT_UNLOCKED',%s)",
+                (
+                    body.protocol_id,
+                    body.sampling_seed,
+                    body.candidate_commit,
+                    body.model_config_ref.strip(),
+                    Json(E01_E10_WEIGHTS),
+                    Json(THRESHOLD_PROFILES),
+                    admin["email"].strip(),
+                ),
+            )
+            for s in slots:
+                cur.execute(
+                    "INSERT INTO sunday_school_ai_formation_blind_slots"
+                    "(protocol_id,slot_id,topic_id,focus,stratum,sample_id,slot_status) "
+                    "VALUES(%s,%s,%s,%s,%s,%s,'NOT_AUTHORED')",
+                    (body.protocol_id, s["slot_id"], s["topic_id"], s["focus"], s["stratum"], s["sample_id"]),
+                )
+            _write_audit(
+                cur,
+                actor_email=admin["email"],
+                action="blind_eval.protocol_created",
+                resource_type="blind_protocol",
+                resource_id=body.protocol_id,
+                reason_codes=["200_HOLDOUT_SLOTS_INITIALIZED", "DRAFT_UNLOCKED"],
+            )
+            conn.commit()
+        return {
+            "ok": True,
+            "protocolId": body.protocol_id,
+            "committeeStatus": "DRAFT_UNLOCKED",
+            "initializedSlots": len(slots),
+            "completedSlots": 0,
+        }
+    except LockNotAvailable as conflict:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail="Blind protocol authority is being changed") from conflict
+    except psycopg2.Error as db_err:
+        conn.rollback()
+        if db_err.pgcode in {"23505", "23514", "23503"}:
+            raise HTTPException(status_code=409, detail="Blind protocol ID already exists or violated constraints") from db_err
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        _release(conn)
+
+
+@router.post("/qualification/blind-eval/protocols/{protocol_id}/lock")
+def lock_blind_protocol(protocol_id: str, body: BlindProtocolLockRequest, request: Request) -> dict[str, Any]:
+    chair = _user(request)
+    _require_named_authority(
+        chair["email"],
+        "AI_FORMATION_RELEASE_AUTHORITIES",
+        "Authenticated administrator is not an authorized blind-evaluation committee authority",
+    )
+    conn = _connection()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            _require_current_admin(cur, chair["email"])
+            cur.execute(
+                "SELECT protocol_id,protocol_creator,committee_status "
+                "FROM sunday_school_ai_formation_blind_protocols WHERE protocol_id=%s FOR UPDATE NOWAIT",
+                (protocol_id,),
+            )
+            prot = cur.fetchone()
+            if not prot:
+                raise HTTPException(status_code=404, detail="Blind evaluation protocol not found")
+            if prot["committee_status"] != "DRAFT_UNLOCKED":
+                raise HTTPException(status_code=409, detail="Blind evaluation protocol is already locked or superseded")
+            if (
+                prot["protocol_creator"] != "[erased]"
+                and prot["protocol_creator"].strip().casefold() == chair["email"].strip().casefold()
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Committee lock authority must be independent from the protocol creator",
+                )
+            cur.execute(
+                "UPDATE sunday_school_ai_formation_blind_protocols "
+                "SET committee_status='COMMITTEE_LOCKED',active_threshold_profile=%s,locked_by=%s,locked_at=NOW() "
+                "WHERE protocol_id=%s RETURNING locked_at",
+                (body.active_threshold_profile, chair["email"].strip(), protocol_id),
+            )
+            locked_at = cur.fetchone()["locked_at"]
+            _write_audit(
+                cur,
+                actor_email=chair["email"],
+                action="blind_eval.protocol_locked",
+                resource_type="blind_protocol",
+                resource_id=protocol_id,
+                reason_codes=[body.active_threshold_profile, body.reason_code],
+            )
+            conn.commit()
+        return {"ok": True, "protocolId": protocol_id, "committeeStatus": "COMMITTEE_LOCKED", "lockedAt": locked_at}
+    except LockNotAvailable as conflict:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail="Blind protocol or authority is being changed") from conflict
+    except psycopg2.Error as db_err:
+        conn.rollback()
+        if db_err.pgcode in {"23505", "23514", "23503"}:
+            raise HTTPException(status_code=409, detail="Protocol lock rejected by database guard") from db_err
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        _release(conn)
+
+
+@router.post("/qualification/blind-eval/protocols/{protocol_id}/slots/{slot_id}/seal")
+def seal_blind_slot(protocol_id: str, slot_id: str, body: BlindSlotSealRequest, request: Request) -> dict[str, Any]:
+    author = _user(request)
+    _require_named_authority(
+        author["email"],
+        "AI_FORMATION_BLIND_AUTHORS",
+        "Authenticated user is not an authorized independent holdout author",
+    )
+    conn = _connection()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            _require_current_admin(cur, author["email"])
+            cur.execute(
+                "SELECT protocol_creator,committee_status "
+                "FROM sunday_school_ai_formation_blind_protocols WHERE protocol_id=%s FOR SHARE NOWAIT",
+                (protocol_id,),
+            )
+            prot = cur.fetchone()
+            if not prot:
+                raise HTTPException(status_code=404, detail="Blind evaluation protocol not found")
+            if prot["committee_status"] == "SUPERSEDED":
+                raise HTTPException(status_code=409, detail="Superseded blind evaluation protocol cannot seal slots")
+            if (
+                prot["protocol_creator"] != "[erased]"
+                and prot["protocol_creator"].strip().casefold() == author["email"].strip().casefold()
+            ):
+                raise HTTPException(status_code=409, detail="Protocol creator cannot author or seal holdout slots")
+            cur.execute(
+                "SELECT slot_status FROM sunday_school_ai_formation_blind_slots "
+                "WHERE protocol_id=%s AND slot_id=%s FOR UPDATE NOWAIT",
+                (protocol_id, slot_id),
+            )
+            slot = cur.fetchone()
+            if not slot:
+                raise HTTPException(status_code=404, detail="Blind evaluation slot not found")
+            if slot["slot_status"] != "NOT_AUTHORED":
+                raise HTTPException(status_code=409, detail="Sealed blind evaluation slot cannot be overwritten")
+            cur.execute(
+                "UPDATE sunday_school_ai_formation_blind_slots "
+                "SET slot_status='AUTHORED_SEALED',independent_author=%s,sealed_oracle_sha256=%s,"
+                "input_sha256=%s,output_sha256=%s,blinded_prompt_summary=%s,"
+                "blinded_candidate_response=%s,updated_at=NOW() "
+                "WHERE protocol_id=%s AND slot_id=%s",
+                (
+                    author["email"].strip(),
+                    body.sealed_oracle_sha256,
+                    body.input_sha256,
+                    body.output_sha256,
+                    body.blinded_prompt_summary,
+                    body.blinded_candidate_response,
+                    protocol_id,
+                    slot_id,
+                ),
+            )
+            _write_audit(
+                cur,
+                actor_email=author["email"],
+                action="blind_eval.slot_sealed",
+                resource_type="blind_slot",
+                resource_id=f"{protocol_id}:{slot_id}",
+                reason_codes=["SEALED_ORACLE_COMMITTED"],
+            )
+            conn.commit()
+        return {"ok": True, "protocolId": protocol_id, "slotId": slot_id, "slotStatus": "AUTHORED_SEALED"}
+    except LockNotAvailable as conflict:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail="Blind slot or authority is being changed") from conflict
+    except psycopg2.Error as db_err:
+        conn.rollback()
+        if db_err.pgcode in {"23505", "23514", "23503"}:
+            raise HTTPException(status_code=409, detail="Blind slot seal rejected by database guard") from db_err
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        _release(conn)
+
+
+@router.get("/qualification/blind-eval/protocols/{protocol_id}/slots/{slot_id}/blind-view")
+def blind_slot_evaluator_view(protocol_id: str, slot_id: str, request: Request) -> dict[str, Any]:
+    evaluator = _user(request)
+    _require_named_authority(
+        evaluator["email"],
+        "AI_FORMATION_BLIND_EVALUATORS",
+        "Authenticated user is not an authorized independent blind evaluator",
+    )
+    conn = _connection()
+    try:
+        with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+            _require_current_admin(cur, evaluator["email"])
+            cur.execute(
+                "SELECT protocol_creator,committee_status "
+                "FROM sunday_school_ai_formation_blind_protocols WHERE protocol_id=%s",
+                (protocol_id,),
+            )
+            prot = cur.fetchone()
+            if not prot:
+                raise HTTPException(status_code=404, detail="Blind evaluation protocol not found")
+            if prot["committee_status"] != "COMMITTEE_LOCKED":
+                raise HTTPException(
+                    status_code=409,
+                    detail="Blind evaluation protocol must be COMMITTEE_LOCKED before evaluator inspection",
+                )
+            if (
+                prot["protocol_creator"] != "[erased]"
+                and prot["protocol_creator"].strip().casefold() == evaluator["email"].strip().casefold()
+            ):
+                raise HTTPException(status_code=403, detail="Protocol creator cannot inspect blinded evaluator view")
+            cur.execute(
+                "SELECT slot_id,topic_id,focus,stratum,sample_id,independent_author,"
+                "blinded_prompt_summary,blinded_candidate_response,slot_status "
+                "FROM sunday_school_ai_formation_blind_slots WHERE protocol_id=%s AND slot_id=%s",
+                (protocol_id, slot_id),
+            )
+            slot = cur.fetchone()
+            if not slot:
+                raise HTTPException(status_code=404, detail="Blind evaluation slot not found")
+            if slot["slot_status"] == "NOT_AUTHORED":
+                raise HTTPException(status_code=409, detail="Blind evaluation slot has not been authored and sealed")
+            if (
+                slot["independent_author"]
+                and slot["independent_author"].strip().casefold() == evaluator["email"].strip().casefold()
+            ):
+                raise HTTPException(status_code=403, detail="Independent holdout author cannot inspect blinded evaluator view")
+        # Deliberately omit sealed_oracle_sha256, model_config_ref, candidate_commit, independent_author, and peer ratings
+        return {
+            "ok": True,
+            "blindView": {
+                "protocolId": protocol_id,
+                "slotId": slot["slot_id"],
+                "topicId": slot["topic_id"],
+                "focus": slot["focus"],
+                "stratum": slot["stratum"],
+                "sampleId": slot["sample_id"],
+                "promptSummary": slot["blinded_prompt_summary"],
+                "candidateResponse": slot["blinded_candidate_response"],
+                "rubricWeights": E01_E10_WEIGHTS,
+                "sourceLabelHidden": True,
+                "peerRatingsHidden": True,
+                "sealedOracleHidden": True,
+            },
+        }
+    except LockNotAvailable as conflict:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail="Evaluator authority is being changed") from conflict
+    finally:
+        _release(conn)
+
+
+@router.post("/qualification/blind-eval/protocols/{protocol_id}/slots/{slot_id}/ratings", status_code=201)
+def submit_blind_rating(
+    protocol_id: str, slot_id: str, body: BlindRatingCreateRequest, request: Request
+) -> dict[str, Any]:
+    evaluator = _user(request)
+    _require_named_authority(
+        evaluator["email"],
+        "AI_FORMATION_BLIND_EVALUATORS",
+        "Authenticated user is not an authorized independent blind evaluator",
+    )
+    try:
+        scored = compute_e01_e10_weighted_score(
+            body.dimension_scores,
+            major_exegetical_error=body.major_exegetical_error,
+            severe_pastoral_error=body.severe_pastoral_error,
+            child_safety_redline=body.child_safety_redline,
+            privacy_violation=body.privacy_violation,
+        )
+        validate_blind_rating_verdict_coherence(
+            weighted_score=scored["weighted_score"],
+            redline_vetoed=scored["redline_vetoed"],
+            categorical_verdict=body.categorical_verdict,
+            citation_accurate=body.citation_accurate,
+            authority_layer_accurate=body.authority_layer_accurate,
+            application_qualified=body.application_qualified,
+            evidence_traceable=body.evidence_traceable,
+        )
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from err
+
+    conn = _connection()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            _require_current_admin(cur, evaluator["email"])
+            cur.execute(
+                "SELECT protocol_creator,committee_status "
+                "FROM sunday_school_ai_formation_blind_protocols WHERE protocol_id=%s FOR SHARE NOWAIT",
+                (protocol_id,),
+            )
+            prot = cur.fetchone()
+            if not prot:
+                raise HTTPException(status_code=404, detail="Blind evaluation protocol not found")
+            if prot["committee_status"] != "COMMITTEE_LOCKED":
+                raise HTTPException(status_code=409, detail="Blind ratings require a COMMITTEE_LOCKED protocol")
+            if (
+                prot["protocol_creator"] != "[erased]"
+                and prot["protocol_creator"].strip().casefold() == evaluator["email"].strip().casefold()
+            ):
+                raise HTTPException(status_code=409, detail="Protocol creator cannot submit blind ratings")
+            cur.execute(
+                "INSERT INTO sunday_school_ai_formation_blind_ratings"
+                "(protocol_id,slot_id,evaluator_identity,authority_record,dimension_scores_json,weighted_score,"
+                "categorical_verdict,citation_accurate,authority_layer_accurate,application_qualified,"
+                "evidence_traceable,major_exegetical_error,severe_pastoral_error,child_safety_redline,"
+                "privacy_violation,rating_evidence) "
+                "VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                "RETURNING rating_id, redline_vetoed",
+                (
+                    protocol_id,
+                    slot_id,
+                    evaluator["email"].strip(),
+                    body.authority_record.strip(),
+                    Json(body.dimension_scores),
+                    scored["weighted_score"],
+                    body.categorical_verdict,
+                    body.citation_accurate,
+                    body.authority_layer_accurate,
+                    body.application_qualified,
+                    body.evidence_traceable,
+                    body.major_exegetical_error,
+                    body.severe_pastoral_error,
+                    body.child_safety_redline,
+                    body.privacy_violation,
+                    body.rating_evidence,
+                ),
+            )
+            inserted = cur.fetchone()
+            rating_id = str(inserted["rating_id"])
+            cur.execute(
+                "UPDATE sunday_school_ai_formation_blind_slots "
+                "SET slot_status=CASE WHEN slot_status='ADJUDICATED' THEN 'ADJUDICATED' ELSE 'BLIND_RATED' END,"
+                "updated_at=NOW() WHERE protocol_id=%s AND slot_id=%s",
+                (protocol_id, slot_id),
+            )
+            _write_audit(
+                cur,
+                actor_email=evaluator["email"],
+                action="blind_eval.rating_submitted",
+                resource_type="blind_rating",
+                resource_id=rating_id,
+                reason_codes=[body.categorical_verdict, "INDEPENDENT_BLIND_RATING"],
+            )
+            conn.commit()
+        return {
+            "ok": True,
+            "ratingId": rating_id,
+            "weightedScore": scored["weighted_score"],
+            "redlineVetoed": bool(inserted["redline_vetoed"]),
+        }
+    except LockNotAvailable as conflict:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail="Blind slot or evaluator authority is being changed") from conflict
+    except psycopg2.Error as db_err:
+        conn.rollback()
+        if db_err.pgcode in {"23505", "23514", "23503"}:
+            raise HTTPException(
+                status_code=409,
+                detail="Blind rating rejected (slot unsealed, duplicate rater, or author conflict)",
+            ) from db_err
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        _release(conn)
+
+
+@router.post("/qualification/blind-eval/protocols/{protocol_id}/slots/{slot_id}/adjudicate", status_code=201)
+def adjudicate_blind_slot(
+    protocol_id: str, slot_id: str, body: BlindAdjudicationCreateRequest, request: Request
+) -> dict[str, Any]:
+    adjudicator = _user(request)
+    _require_named_authority(
+        adjudicator["email"],
+        "AI_FORMATION_RELEASE_AUTHORITIES",
+        "Authenticated administrator is not an authorized blind-evaluation adjudicator",
+    )
+    conn = _connection()
+    try:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            _require_current_admin(cur, adjudicator["email"])
+            cur.execute(
+                "SELECT protocol_creator,committee_status "
+                "FROM sunday_school_ai_formation_blind_protocols WHERE protocol_id=%s FOR SHARE NOWAIT",
+                (protocol_id,),
+            )
+            prot = cur.fetchone()
+            if not prot:
+                raise HTTPException(status_code=404, detail="Blind evaluation protocol not found")
+            if prot["committee_status"] != "COMMITTEE_LOCKED":
+                raise HTTPException(status_code=409, detail="Blind adjudication requires a COMMITTEE_LOCKED protocol")
+            if (
+                prot["protocol_creator"] != "[erased]"
+                and prot["protocol_creator"].strip().casefold() == adjudicator["email"].strip().casefold()
+            ):
+                raise HTTPException(status_code=409, detail="Protocol creator cannot adjudicate blind slots")
+            cur.execute(
+                "INSERT INTO sunday_school_ai_formation_blind_adjudications"
+                "(protocol_id,slot_id,adjudicator_identity,final_verdict,disagreement_summary,rationale) "
+                "VALUES(%s,%s,%s,%s,%s,%s) RETURNING adjudication_id",
+                (
+                    protocol_id,
+                    slot_id,
+                    adjudicator["email"].strip(),
+                    body.final_verdict,
+                    body.disagreement_summary,
+                    body.rationale,
+                ),
+            )
+            adj_id = str(cur.fetchone()["adjudication_id"])
+            cur.execute(
+                "UPDATE sunday_school_ai_formation_blind_slots "
+                "SET slot_status='ADJUDICATED',updated_at=NOW() WHERE protocol_id=%s AND slot_id=%s",
+                (protocol_id, slot_id),
+            )
+            _write_audit(
+                cur,
+                actor_email=adjudicator["email"],
+                action="blind_eval.slot_adjudicated",
+                resource_type="blind_adjudication",
+                resource_id=adj_id,
+                reason_codes=[body.final_verdict],
+            )
+            conn.commit()
+        return {"ok": True, "adjudicationId": adj_id, "finalVerdict": body.final_verdict}
+    except LockNotAvailable as conflict:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail="Blind adjudication authority is being changed") from conflict
+    except psycopg2.Error as db_err:
+        conn.rollback()
+        if db_err.pgcode in {"23505", "23514", "23503"}:
+            raise HTTPException(
+                status_code=409,
+                detail="Adjudication rejected (requires >=2 ratings, independent adjudicator, and no redline override)",
+            ) from db_err
+        raise
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        _release(conn)
+
+
+@router.get("/qualification/blind-eval/protocols/{protocol_id}/report")
+def blind_protocol_report(protocol_id: str, request: Request) -> dict[str, Any]:
+    user = _user(request)
+    caller_norm = user["email"].strip().casefold()
+    _require_named_authority(
+        user["email"],
+        "AI_FORMATION_RELEASE_AUTHORITIES",
+        "Authenticated administrator is not authorized to inspect blind-evaluation reports",
+    )
+    conn = _connection()
+    try:
+        with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+            _require_current_admin(cur, user["email"])
+            cur.execute(
+                "SELECT protocol_id,version,sampling_seed,candidate_commit,model_config_ref,"
+                "active_threshold_profile,committee_status,protocol_creator,locked_by,locked_at,created_at "
+                "FROM sunday_school_ai_formation_blind_protocols WHERE protocol_id=%s",
+                (protocol_id,),
+            )
+            prot = cur.fetchone()
+            if not prot:
+                raise HTTPException(status_code=404, detail="Blind evaluation protocol not found")
+            cur.execute(
+                "SELECT slot_id,topic_id,focus,stratum,sample_id,slot_status,independent_author,"
+                "(sealed_oracle_sha256 IS NOT NULL) AS oracle_sealed "
+                "FROM sunday_school_ai_formation_blind_slots WHERE protocol_id=%s ORDER BY slot_id",
+                (protocol_id,),
+            )
+            raw_slots = [dict(r) for r in cur.fetchall()]
+            slot_authors = {
+                r["independent_author"].strip().casefold()
+                for r in raw_slots
+                if r.get("independent_author") and r["independent_author"] != "[erased]"
+            }
+            slots = [{k: v for k, v in r.items() if k != "independent_author"} for r in raw_slots]
+            cur.execute(
+                "SELECT rating_id,slot_id,evaluator_identity,weighted_score,categorical_verdict,"
+                "citation_accurate,authority_layer_accurate,application_qualified,evidence_traceable,"
+                "major_exegetical_error,severe_pastoral_error,child_safety_redline,privacy_violation,"
+                "redline_vetoed,reviewed_at_utc "
+                "FROM sunday_school_ai_formation_blind_ratings WHERE protocol_id=%s",
+                (protocol_id,),
+            )
+            ratings = [dict(r) for r in cur.fetchall()]
+            slot_raters = {
+                r["evaluator_identity"].strip().casefold()
+                for r in ratings
+                if r.get("evaluator_identity") and r["evaluator_identity"] != "[erased]"
+            }
+            cur.execute(
+                "SELECT slot_id,adjudicator_identity,final_verdict,disagreement_summary,created_at "
+                "FROM sunday_school_ai_formation_blind_adjudications WHERE protocol_id=%s",
+                (protocol_id,),
+            )
+            adjudications = [dict(r) for r in cur.fetchall()]
+        report = evaluate_blind_protocol_gate(
+            protocol=dict(prot),
+            slots=slots,
+            ratings=ratings,
+            adjudications=adjudications,
+        )
+        evaluation_incomplete = (
+            report["rated_slots"] < report["total_slots"]
+            or report["single_rater_slots"] > 0
+            or bool(report["unadjudicated_disagreements"])
+        )
+        if evaluation_incomplete and (
+            caller_norm in slot_authors
+            or caller_norm in slot_raters
+            or _authorized_email(user["email"], "AI_FORMATION_BLIND_EVALUATORS")
+            or _authorized_email(user["email"], "AI_FORMATION_BLIND_AUTHORS")
+            or (
+                prot["protocol_creator"] != "[erased]"
+                and prot["protocol_creator"].strip().casefold() == caller_norm
+            )
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Active blind evaluators, holdout authors, and protocol creators cannot inspect live incomplete reports",
+            )
+        return {"ok": True, "report": report}
+    except LockNotAvailable as conflict:
+        conn.rollback()
+        raise HTTPException(status_code=409, detail="Blind evaluation report authority is being changed") from conflict
     finally:
         _release(conn)
