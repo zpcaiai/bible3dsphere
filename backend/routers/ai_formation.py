@@ -1916,7 +1916,8 @@ def bind_review_work_order(slot_id: str, body: WorkOrderBindReviewRequest, reque
                 raise HTTPException(status_code=409, detail="Assigned reviewer authority has expired")
 
             cur.execute(
-                "SELECT created_by FROM sunday_school_ai_formation_content WHERE id=%s AND version=%s",
+                "SELECT created_by FROM sunday_school_ai_formation_content WHERE id=%s AND version=%s "
+                "FOR SHARE NOWAIT",
                 (wo["content_id"], wo["content_version"]),
             )
             c_row = cur.fetchone()
@@ -2421,6 +2422,22 @@ def adjudicate_blind_slot(
                 and prot["protocol_creator"].strip().casefold() == adjudicator["email"].strip().casefold()
             ):
                 raise HTTPException(status_code=409, detail="Protocol creator cannot adjudicate blind slots")
+            cur.execute(
+                "SELECT categorical_verdict FROM sunday_school_ai_formation_blind_ratings "
+                "WHERE protocol_id=%s AND slot_id=%s",
+                (protocol_id, slot_id),
+            )
+            slot_verdicts = [r["categorical_verdict"] for r in cur.fetchall()]
+            if len(slot_verdicts) < 2 or len(set(slot_verdicts)) < 2:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Adjudication is permitted only for genuinely disagreeing independent blind ratings",
+                )
+            if body.final_verdict == "PASS" and "PASS" not in slot_verdicts:
+                raise HTTPException(
+                    status_code=409,
+                    detail="PASS adjudication requires at least one independent PASS blind rating",
+                )
             cur.execute(
                 "INSERT INTO sunday_school_ai_formation_blind_adjudications"
                 "(protocol_id,slot_id,adjudicator_identity,final_verdict,disagreement_summary,rationale) "

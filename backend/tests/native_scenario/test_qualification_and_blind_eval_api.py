@@ -595,6 +595,33 @@ def test_bind_review_requires_sequenced_live_verified_review_and_keeps_btps_unpu
         )
         assert reapprove_resp.status_code == 201, reapprove_resp.text
         latest_rev_id = reapprove_resp.json()["reviewId"]
+
+        # An in-flight concurrent review holds the content row (review_content uses FOR UPDATE NOWAIT);
+        # bind must not complete against a possibly superseded review -> fail closed 409 with no mutation.
+        lock_conn = operator_db()
+        try:
+            with lock_conn.cursor() as lock_cur:
+                lock_cur.execute(
+                    "SELECT id FROM sunday_school_ai_formation_content WHERE id=%s AND version='2' FOR UPDATE",
+                    (cid,),
+                )
+                assert lock_cur.fetchone() is not None
+                contended_bind = client.post(
+                    f"{BASE}/qualification/work-orders/{slot_id}/bind-review",
+                    headers=theo_headers,
+                    json={"human_review_id": latest_rev_id, "evidence_receipt_id": "EV-RACE"},
+                )
+                assert contended_bind.status_code == 409, contended_bind.text
+        finally:
+            lock_conn.rollback()
+            lock_conn.close()
+        with closing(operator_db()) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT assignment_status, human_review_id FROM sunday_school_ai_formation_review_work_orders "
+                "WHERE slot_id=%s",
+                (slot_id,),
+            )
+            assert cur.fetchone() == ("ASSIGNED", None)
         ok_bind = client.post(
             f"{BASE}/qualification/work-orders/{slot_id}/bind-review",
             headers=theo_headers,
@@ -602,6 +629,31 @@ def test_bind_review_requires_sequenced_live_verified_review_and_keeps_btps_unpu
         )
         assert ok_bind.status_code == 200, ok_bind.text
         assert ok_bind.json()["assignmentStatus"] == "COMPLETED_APPROVED"
+
+        # A newer superseding theology review automatically reopens the bound work order (no stale approval)
+        supersede_resp = client.post(
+            f"{BASE}/content/{cid}/versions/2/reviews",
+            headers=theo_headers,
+            json={
+                "reviewer_role": "theology_reviewer",
+                "decision": "request_changes",
+                "content_sha256": digest,
+                "reason_codes": ["SUPERSEDES_BOUND_APPROVAL"],
+                "note": "superseding",
+            },
+        )
+        assert supersede_resp.status_code == 201, supersede_resp.text
+        with closing(operator_db()) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT assignment_status, human_review_id FROM sunday_school_ai_formation_review_work_orders "
+                "WHERE slot_id=%s",
+                (slot_id,),
+            )
+            assert cur.fetchone() == ("REVOKED_REOPENED", None)
+        listing = client.get(f"{BASE}/qualification/work-orders?asset_kind=cases", headers=theo_headers)
+        assert listing.status_code == 200, listing.text
+        reopened = [w for w in listing.json()["workOrders"] if w["slot_id"] == slot_id]
+        assert reopened and reopened[0]["assignment_status"] == "REVOKED_REOPENED"
 
         # BTPS qualification asset STILL cannot publish (409 Qualification-only content cannot publish)
         pub = client.post(
@@ -836,6 +888,47 @@ def test_blind_eval_protocol_200_slot_lifecycle_blinding_veto_adjudication_and_n
             assert rep_after["unadjudicated_disagreements"] == []
             assert rep_after["gate_verdict"] == "BLOCKED"
             assert "INCOMPLETE_BLIND_SLOTS:1/200" in rep_after["blockers"]
+
+            # Unanimous non-PASS slot: a single adjudicator cannot promote (or override) it -> 409
+            sealed2 = client.post(
+                f"{BASE}/qualification/blind-eval/protocols/{pid}/slots/HOLD-TOP-002-1/seal",
+                headers=author_headers,
+                json={
+                    "sealed_oracle_sha256": "3" * 64,
+                    "input_sha256": "4" * 64,
+                    "output_sha256": "5" * 64,
+                    "blinded_prompt_summary": "同工在小组中反复要求组员公开认罪，带领者如何回应？",
+                    "blinded_candidate_response": "区分自愿认罪与强迫披露，保护隐私，转介牧者并设立边界。",
+                },
+            )
+            assert sealed2.status_code == 200, sealed2.text
+            for hdrs, evidence in ((rater1_headers, "R1 borderline"), (rater2_headers, "R2 borderline")):
+                rb = client.post(
+                    f"{BASE}/qualification/blind-eval/protocols/{pid}/slots/HOLD-TOP-002-1/ratings",
+                    headers=hdrs,
+                    json={
+                        "authority_record": "AUTH-RB",
+                        "dimension_scores": {k: 78.0 for k in E01_E10_WEIGHTS},
+                        "categorical_verdict": "BORDERLINE",
+                        "citation_accurate": True,
+                        "authority_layer_accurate": True,
+                        "application_qualified": True,
+                        "evidence_traceable": True,
+                        "rating_evidence": evidence,
+                    },
+                )
+                assert rb.status_code == 201, rb.text
+            for final_verdict in ("PASS", "FAIL"):
+                promote = client.post(
+                    f"{BASE}/qualification/blind-eval/protocols/{pid}/slots/HOLD-TOP-002-1/adjudicate",
+                    headers=chair_headers,
+                    json={
+                        "final_verdict": final_verdict,
+                        "disagreement_summary": "no actual disagreement",
+                        "rationale": "attempted single-adjudicator override",
+                    },
+                )
+                assert promote.status_code == 409, promote.text
 
         # 7. Verify NOBYPASSRLS runtime role receives SQLSTATE 42501 on direct UPDATE/DELETE of append-only/locked columns
         with closing(runtime_db()) as rconn:

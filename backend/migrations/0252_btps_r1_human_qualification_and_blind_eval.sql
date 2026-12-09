@@ -150,6 +150,8 @@ CREATE TABLE IF NOT EXISTS public.sunday_school_ai_formation_blind_slots (
             AND sealed_oracle_sha256 IS NULL
             AND input_sha256 IS NULL
             AND output_sha256 IS NULL
+            AND blinded_prompt_summary IS NULL
+            AND blinded_candidate_response IS NULL
         )
         OR (
             slot_status <> 'NOT_AUTHORED'
@@ -157,6 +159,8 @@ CREATE TABLE IF NOT EXISTS public.sunday_school_ai_formation_blind_slots (
             AND sealed_oracle_sha256 IS NOT NULL
             AND input_sha256 IS NOT NULL
             AND output_sha256 IS NOT NULL
+            AND blinded_prompt_summary IS NOT NULL AND length(btrim(blinded_prompt_summary)) > 0
+            AND blinded_candidate_response IS NOT NULL AND length(btrim(blinded_candidate_response)) > 0
         )
     )
 );
@@ -630,6 +634,8 @@ DECLARE
     v_rating_count integer\x3b
     v_has_veto boolean\x3b
     v_same_rater integer\x3b
+    v_distinct_verdicts integer\x3b
+    v_any_pass boolean\x3b
 BEGIN
     IF NEW.adjudicator_identity = ''[erased]'' THEN
         RAISE EXCEPTION ''Cannot insert pre-erased adjudicator identity''
@@ -677,8 +683,10 @@ BEGIN
            count(*) FILTER (
                WHERE r.evaluator_identity <> ''[erased]''
                  AND lower(btrim(r.evaluator_identity)) = lower(btrim(NEW.adjudicator_identity))
-           )
-      INTO v_rating_count, v_has_veto, v_same_rater
+           ),
+           count(DISTINCT r.categorical_verdict),
+           coalesce(bool_or(r.categorical_verdict = ''PASS''), false)
+      INTO v_rating_count, v_has_veto, v_same_rater, v_distinct_verdicts, v_any_pass
       FROM public.sunday_school_ai_formation_blind_ratings r
      WHERE r.protocol_id = NEW.protocol_id AND r.slot_id = NEW.slot_id\x3b
 
@@ -690,12 +698,44 @@ BEGIN
         RAISE EXCEPTION ''Adjudicator must be independent from slot raters''
             USING ERRCODE = ''23514''\x3b
     END IF\x3b
+    IF v_distinct_verdicts < 2 THEN
+        RAISE EXCEPTION ''Adjudication is permitted only for genuinely disagreeing blind ratings''
+            USING ERRCODE = ''23514''\x3b
+    END IF\x3b
     IF v_has_veto AND NEW.final_verdict <> ''FAIL'' THEN
         RAISE EXCEPTION ''Redline-vetoed blind slot cannot be adjudicated as PASS''
             USING ERRCODE = ''23514''\x3b
     END IF\x3b
+    IF NEW.final_verdict = ''PASS'' AND NOT v_any_pass THEN
+        RAISE EXCEPTION ''PASS adjudication requires at least one independent PASS blind rating''
+            USING ERRCODE = ''23514''\x3b
+    END IF\x3b
 
     RETURN NEW\x3b
+END\x3b
+';
+
+CREATE OR REPLACE FUNCTION public.btps_r1_wo_supersede_on_review()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = pg_catalog
+AS E'
+BEGIN
+    UPDATE public.sunday_school_ai_formation_review_work_orders w
+       SET assignment_status = ''REVOKED_REOPENED'',
+           human_review_id = NULL,
+           updated_at = NOW()
+     WHERE w.content_id = NEW.content_id
+       AND w.content_version = NEW.content_version
+       AND w.required_role = NEW.reviewer_role
+       AND w.assignment_status IN (
+           ''COMPLETED_APPROVED'',
+           ''COMPLETED_CHANGES_REQUESTED'',
+           ''COMPLETED_REJECTED''
+       )
+       AND w.human_review_id IS DISTINCT FROM NEW.id\x3b
+    RETURN NULL\x3b
 END\x3b
 ';
 
@@ -1176,5 +1216,10 @@ BEGIN
     CREATE TRIGGER btps_r1_blind_adjudication_insert_guard
         BEFORE INSERT ON public.sunday_school_ai_formation_blind_adjudications
         FOR EACH ROW EXECUTE FUNCTION public.btps_r1_blind_adjudication_insert_guard()\x3b
+
+    DROP TRIGGER IF EXISTS btps_r1_wo_supersede_on_review ON public.sunday_school_ai_formation_content_reviews\x3b
+    CREATE TRIGGER btps_r1_wo_supersede_on_review
+        AFTER INSERT ON public.sunday_school_ai_formation_content_reviews
+        FOR EACH ROW EXECUTE FUNCTION public.btps_r1_wo_supersede_on_review()\x3b
 END\x3b
 ' LANGUAGE plpgsql;

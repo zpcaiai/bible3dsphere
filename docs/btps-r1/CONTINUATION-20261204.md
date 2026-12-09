@@ -1947,3 +1947,42 @@ and audited through a separate read-only adversarial subagent:
      deterministically) and materializing all `200` stratified holdout
      blind-evaluation slots (`50/50/30/30/20/20`) into PostgreSQL 17 with `0`
      fabricated human signoffs.
+
+3. **Re-audit remediation round 2 (`btps-r1-qualification-remediation-r2-01a23b3f`)**:
+   An independent read-only re-audit confirmed the five round-1 fixes except one
+   residual bypass, and reported four findings, all remediated here:
+   - **P1-A (dual control)**: a single release authority could adjudicate a
+     unanimous non-PASS slot (or a BORDERLINE-vs-FAIL disagreement) to PASS and
+     satisfy the `>= 95%` slot pass gate. Now rejected in three layers:
+     `btps_r1_blind_adjudication_insert_guard` requires genuine disagreement
+     (`count(DISTINCT categorical_verdict) >= 2`) and at least one independent PASS
+     rating for a PASS final verdict; `adjudicate_blind_slot` returns `409` for the
+     same cases; `evaluate_blind_protocol_gate` ignores adjudications on unanimous
+     slots and records `INVALID_ADJUDICATIONS` as a blocker.
+   - **P2-A (stale ledger)**: a superseding same-role review now reopens any bound
+     `COMPLETED_*` work order (`REVOKED_REOPENED`, `human_review_id = NULL`) via the
+     `btps_r1_wo_supersede_on_review` AFTER INSERT trigger. Deployment note: this
+     trigger is `SECURITY INVOKER`; the runtime role that inserts reviews must hold
+     `SELECT` and `UPDATE (assignment_status, human_review_id, updated_at)` on
+     `sunday_school_ai_formation_review_work_orders`, otherwise review insertion
+     fails closed with `42501` rather than leaving a stale approval.
+   - **P2-B (CLI)**: `run_btps_qualification_automation.py` refuses to rewrite the
+     candidate commit/model of a DRAFT protocol that already has a sealed slot, and
+     verifies all post-image invariants before `COMMIT`, so a violation rolls back.
+     The CLI remains a pre-audit materializer: once genuine human approvals or
+     sealed slots exist, its zero-approval/zero-authored invariants make reruns
+     fail closed by design.
+   - **P3-A (seal payload)**: `chk_btps_blind_slot_seal` requires non-empty
+     blinded prompt/response on sealed slots and forbids them on unauthored slots.
+   - **P3-R2 (bind/review race, found by the round-2 re-audit)**:
+     `bind_review_work_order` now takes `FOR SHARE NOWAIT` on the content row before
+     resolving `_latest_reviews`, which conflicts with `review_content`'s
+     `FOR UPDATE NOWAIT` and the `0251` counter update, so a bind racing an
+     in-flight superseding review fails closed with `409` instead of completing
+     against a superseded review.
+
+   Boundaries unchanged: `human_approved_slots = 0 / 4,135`,
+   `human_rated_slots = 0 / 200`, `published_btps_rows = 0`, `release_gate = BLOCK`,
+   `certification = NOT_CERTIFIED`; AI pre-checks stay advisory only. Genuine
+   five-role human review, independent blind rating/adjudication, committee lock,
+   and independent E4/E5 release signoff remain human-only and NOT_RUN.

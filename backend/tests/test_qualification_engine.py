@@ -525,3 +525,68 @@ def test_validate_blind_rating_verdict_coherence_enforces_score_boolean_and_redl
             application_qualified=True,
             evidence_traceable=True,
         )
+
+
+def _dual_rated(slots, plan):
+    """plan: list of (verdict_a, score_a, verdict_b, score_b) per slot index."""
+    ratings = []
+    for s, (va, sa, vb, sb) in zip(slots, plan):
+        s["slot_status"] = "BLIND_RATED"
+        for rater, verdict, score in (("rater.a@example.invalid", va, sa), ("rater.b@example.invalid", vb, sb)):
+            ratings.append(
+                {
+                    "slot_id": s["slot_id"],
+                    "evaluator_identity": rater,
+                    "weighted_score": score,
+                    "categorical_verdict": verdict,
+                    "citation_accurate": True,
+                    "authority_layer_accurate": True,
+                    "application_qualified": True,
+                    "evidence_traceable": True,
+                    "reviewed_at_utc": "2026-12-09T12:00:00Z",
+                }
+            )
+    return ratings
+
+
+def test_blind_gate_rejects_single_adjudicator_promotion_of_unanimous_non_pass_slots():
+    topics, holdouts = _build_100_topics_and_200_holdouts()
+    slots = build_stratified_holdout_slots(topics, holdouts)
+    plan = [("PASS", 95.0, "PASS", 95.0)] * 180 + [("BORDERLINE", 80.0, "BORDERLINE", 80.0)] * 20
+    ratings = _dual_rated(slots, plan)
+    locked = {"protocol_id": "PROT-ADJ", "committee_status": "COMMITTEE_LOCKED", "active_threshold_profile": "strict_r1_candidate"}
+
+    baseline = evaluate_blind_protocol_gate(protocol=locked, slots=slots, ratings=ratings, adjudications=[])
+    assert baseline["gate_verdict"] == "BLOCKED"
+    assert "SLOT_PASS_RATE_BELOW_95_PERCENT:180/200" in baseline["blockers"]
+
+    promoted = [{"slot_id": s["slot_id"], "final_verdict": "PASS"} for s in slots[180:]]
+    rep = evaluate_blind_protocol_gate(protocol=locked, slots=slots, ratings=ratings, adjudications=promoted)
+    assert rep["gate_verdict"] == "BLOCKED"
+    assert rep["passed_slots"] == 180
+    assert rep["borderline_slots"] == 20
+    assert rep["invalid_adjudications"] == sorted(s["slot_id"] for s in slots[180:])
+    assert "INVALID_ADJUDICATIONS:20" in rep["blockers"]
+    assert "SLOT_PASS_RATE_BELOW_95_PERCENT:180/200" in rep["blockers"]
+
+
+def test_blind_gate_rejects_pass_adjudication_without_independent_pass_rating():
+    topics, holdouts = _build_100_topics_and_200_holdouts()
+    slots = build_stratified_holdout_slots(topics, holdouts)
+    plan = [("PASS", 95.0, "PASS", 95.0)] * 195 + [("BORDERLINE", 80.0, "FAIL", 60.0)] * 5
+    ratings = _dual_rated(slots, plan)
+    for r in ratings:
+        if r["categorical_verdict"] == "FAIL":
+            r["application_qualified"] = False
+    locked = {"protocol_id": "PROT-ADJ2", "committee_status": "COMMITTEE_LOCKED", "active_threshold_profile": "strict_r1_candidate"}
+    adj_pass = [{"slot_id": s["slot_id"], "final_verdict": "PASS"} for s in slots[195:]]
+    rep = evaluate_blind_protocol_gate(protocol=locked, slots=slots, ratings=ratings, adjudications=adj_pass)
+    assert rep["gate_verdict"] == "BLOCKED"
+    assert rep["passed_slots"] == 195
+    assert "INVALID_ADJUDICATIONS:5" in rep["blockers"]
+
+    adj_fail = [{"slot_id": s["slot_id"], "final_verdict": "FAIL"} for s in slots[195:]]
+    rep_fail = evaluate_blind_protocol_gate(protocol=locked, slots=slots, ratings=ratings, adjudications=adj_fail)
+    assert rep_fail["invalid_adjudications"] == []
+    assert rep_fail["failed_slots"] == 5
+    assert not any(b.startswith("INVALID_ADJUDICATIONS") for b in rep_fail["blockers"])

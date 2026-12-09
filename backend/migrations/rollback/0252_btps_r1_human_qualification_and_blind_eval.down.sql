@@ -34,6 +34,8 @@ BEGIN
         ON public.sunday_school_ai_formation_blind_slots\x3b
     \x44ROP TRIGGER IF EXISTS btps_r1_blind_protocol_guard
         ON public.sunday_school_ai_formation_blind_protocols\x3b
+    \x44ROP TRIGGER IF EXISTS btps_r1_wo_supersede_on_review
+        ON public.sunday_school_ai_formation_content_reviews\x3b
     \x44ROP TRIGGER IF EXISTS btps_r1_wo_integrity_guard
         ON public.sunday_school_ai_formation_review_work_orders\x3b
 
@@ -42,6 +44,7 @@ BEGIN
     \x44ROP FUNCTION IF EXISTS public.btps_r1_blind_rating_insert_guard()\x3b
     \x44ROP FUNCTION IF EXISTS public.btps_r1_blind_slot_guard()\x3b
     \x44ROP FUNCTION IF EXISTS public.btps_r1_blind_protocol_guard()\x3b
+    \x44ROP FUNCTION IF EXISTS public.btps_r1_wo_supersede_on_review()\x3b
     \x44ROP FUNCTION IF EXISTS public.btps_r1_wo_integrity_guard()\x3b
 
     \x44ROP TABLE public.sunday_school_ai_formation_blind_adjudications\x3b

@@ -491,6 +491,163 @@ class QualificationAndBlindEvalSchemaTests(unittest.TestCase):
             finally:
                 conn.rollback()
 
+    def _locked_protocol_with_sealed_slots(self, cur, pid: str, slot_ids: tuple[str, ...]) -> None:
+        cur.execute(
+            "INSERT INTO sunday_school_ai_formation_blind_protocols"
+            "(protocol_id,sampling_seed,candidate_commit,model_config_ref,rubric_weights_json,"
+            "threshold_profiles_json,protocol_creator) "
+            "VALUES(%s,11,%s,'model-v1','{}'::jsonb,'{}'::jsonb,'builder@example.invalid')",
+            (pid, "e" * 40),
+        )
+        cur.execute(
+            "UPDATE sunday_school_ai_formation_blind_protocols "
+            "SET committee_status='COMMITTEE_LOCKED',locked_by='chair@example.invalid',locked_at=NOW() "
+            "WHERE protocol_id=%s",
+            (pid,),
+        )
+        for idx, sid in enumerate(slot_ids, start=1):
+            cur.execute(
+                "INSERT INTO sunday_school_ai_formation_blind_slots"
+                "(protocol_id,slot_id,topic_id,focus,stratum,sample_id,slot_status,independent_author,"
+                "sealed_oracle_sha256,input_sha256,output_sha256,blinded_prompt_summary,blinded_candidate_response) "
+                "VALUES(%s,%s,%s,'NOVEL_TRANSFER','scripture_exegesis',%s,'AUTHORED_SEALED',"
+                "'author.blind@example.invalid',%s,%s,%s,'prompt','response')",
+                (pid, sid, f"TOP-{idx:03d}", f"SMP-{idx:03d}", DIGEST, DIGEST, DIGEST),
+            )
+
+    def _rate(self, cur, pid: str, sid: str, rater: str, score: int, verdict: str, app_ok: bool = True) -> None:
+        cur.execute(
+            "INSERT INTO sunday_school_ai_formation_blind_ratings"
+            "(protocol_id,slot_id,evaluator_identity,authority_record,dimension_scores_json,weighted_score,"
+            "categorical_verdict,citation_accurate,authority_layer_accurate,application_qualified,"
+            "evidence_traceable,rating_evidence) "
+            "VALUES(%s,%s,%s,'AUTH','{}'::jsonb,%s,%s,TRUE,TRUE,%s,TRUE,'ev')",
+            (pid, sid, rater, score, verdict, app_ok),
+        )
+
+    def test_adjudication_requires_genuine_disagreement_and_independent_pass_basis(self) -> None:
+        pid = f"PROT-{uuid.uuid4().hex[:8]}"
+        unanimous, no_pass, disagree = "HOLD-TOP-001-1", "HOLD-TOP-002-1", "HOLD-TOP-003-1"
+        adj_sql = (
+            "INSERT INTO sunday_school_ai_formation_blind_adjudications"
+            "(protocol_id,slot_id,adjudicator_identity,final_verdict,disagreement_summary,rationale) "
+            "VALUES(%s,%s,'chair@example.invalid',%s,'diff','rationale')"
+        )
+        with closing(self.connect()) as conn:
+            try:
+                with conn.cursor() as cur:
+                    self._locked_protocol_with_sealed_slots(cur, pid, (unanimous, no_pass, disagree))
+                    # Unanimous BORDERLINE (score 80) cannot be promoted to PASS (or adjudicated at all)
+                    self._rate(cur, pid, unanimous, "r1@example.invalid", 80, "BORDERLINE")
+                    self._rate(cur, pid, unanimous, "r2@example.invalid", 80, "BORDERLINE")
+                    for verdict in ("PASS", "FAIL"):
+                        self.assert_pgcode(cur, adj_sql, (pid, unanimous, verdict), "23514")
+                    # BORDERLINE vs FAIL disagreement cannot be adjudicated PASS (no PASS rating basis)
+                    self._rate(cur, pid, no_pass, "r1@example.invalid", 80, "BORDERLINE")
+                    self._rate(cur, pid, no_pass, "r2@example.invalid", 60, "FAIL", app_ok=False)
+                    self.assert_pgcode(cur, adj_sql, (pid, no_pass, "PASS"), "23514")
+                    cur.execute(adj_sql, (pid, no_pass, "FAIL"))
+                    # Genuine PASS vs BORDERLINE disagreement may be adjudicated PASS by an independent chair
+                    self._rate(cur, pid, disagree, "r1@example.invalid", 92, "PASS")
+                    self._rate(cur, pid, disagree, "r2@example.invalid", 80, "BORDERLINE")
+                    cur.execute(adj_sql, (pid, disagree, "PASS"))
+                    cur.execute(
+                        "SELECT slot_id, final_verdict FROM sunday_school_ai_formation_blind_adjudications "
+                        "WHERE protocol_id=%s ORDER BY slot_id",
+                        (pid,),
+                    )
+                    self.assertEqual(cur.fetchall(), [(no_pass, "FAIL"), (disagree, "PASS")])
+            finally:
+                conn.rollback()
+
+    def test_sealed_slot_requires_nonempty_blinded_payload(self) -> None:
+        pid = f"PROT-{uuid.uuid4().hex[:8]}"
+        with closing(self.connect()) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO sunday_school_ai_formation_blind_protocols"
+                        "(protocol_id,sampling_seed,candidate_commit,model_config_ref,rubric_weights_json,"
+                        "threshold_profiles_json,protocol_creator) "
+                        "VALUES(%s,3,%s,'model-v1','{}'::jsonb,'{}'::jsonb,'builder@example.invalid')",
+                        (pid, "a" * 40),
+                    )
+                    cur.execute(
+                        "INSERT INTO sunday_school_ai_formation_blind_slots"
+                        "(protocol_id,slot_id,topic_id,focus,stratum,sample_id) "
+                        "VALUES(%s,'HOLD-TOP-001-1','TOP-001','NOVEL_TRANSFER','scripture_exegesis','SMP-001')",
+                        (pid,),
+                    )
+                    seal_sql = (
+                        "UPDATE sunday_school_ai_formation_blind_slots "
+                        "SET slot_status='AUTHORED_SEALED',independent_author='author.blind@example.invalid',"
+                        "sealed_oracle_sha256=%s,input_sha256=%s,output_sha256=%s,"
+                        "blinded_prompt_summary=%s,blinded_candidate_response=%s "
+                        "WHERE protocol_id=%s AND slot_id='HOLD-TOP-001-1'"
+                    )
+                    for prompt, response in ((None, "response"), ("prompt", None), ("   ", "response")):
+                        self.assert_pgcode(cur, seal_sql, (DIGEST, DIGEST, DIGEST, prompt, response, pid), "23514")
+                    # Unauthored slots cannot carry a pre-staged blinded payload
+                    self.assert_pgcode(
+                        cur,
+                        "UPDATE sunday_school_ai_formation_blind_slots SET blinded_candidate_response='x' "
+                        "WHERE protocol_id=%s AND slot_id='HOLD-TOP-001-1'",
+                        (pid,),
+                        "23514",
+                    )
+                    cur.execute(seal_sql, (DIGEST, DIGEST, DIGEST, "prompt", "response", pid))
+            finally:
+                conn.rollback()
+
+    def test_superseding_review_reopens_completed_work_order(self) -> None:
+        cid = f"btps-kae.cases.case-{uuid.uuid4().hex[:8]}"
+        slot = f"WO-{cid}-theology"
+        with closing(self.connect()) as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "INSERT INTO sunday_school_ai_formation_content"
+                        "(id,batch_id,content_kind,version,content_sha256,authority_level,review_status,"
+                        "required_reviews_json,age_bands_json,content_json,source_provenance_json,created_by) "
+                        "VALUES(%s,'10','cases','2',%s,'PASTORAL_WISDOM','theology_review','[]'::jsonb,'[\"adult\"]'::jsonb,"
+                        "'{}'::jsonb,'[{\"qualification_only\":true,\"publication_allowed\":false}]'::jsonb,'author@example.invalid')",
+                        (cid, DIGEST),
+                    )
+                    review_sql = (
+                        "INSERT INTO sunday_school_ai_formation_content_reviews"
+                        "(content_id,content_version,content_sha256,reviewer_email,reviewer_role,decision,reason_codes_json,note) "
+                        "VALUES(%s,'2',%s,'theo@example.invalid',%s,%s,'[\"SCRIPTURE_CONTEXT_CHECKED\"]'::jsonb,'n') RETURNING id"
+                    )
+                    cur.execute(review_sql, (cid, DIGEST, "theology_reviewer", "approve"))
+                    rev_id = cur.fetchone()[0]
+                    cur.execute(
+                        "INSERT INTO sunday_school_ai_formation_review_work_orders"
+                        "(slot_id,asset_kind,asset_id,content_id,content_version,content_sha256,required_role,"
+                        "assignment_status,assigned_reviewer,authority_record,authority_valid_until,recusal_attested,"
+                        "human_review_id,evidence_receipt_id) "
+                        "VALUES(%s,'cases','CASE-SUP-1',%s,'2',%s,'theology_reviewer','COMPLETED_APPROVED',"
+                        "'theo@example.invalid','AUTH-T',NOW()+INTERVAL '30 days',TRUE,%s,'REC-S1')",
+                        (slot, cid, DIGEST, rev_id),
+                    )
+                    # A different role's review does not touch the theology slot
+                    cur.execute(review_sql, (cid, DIGEST, "pastoral_reviewer", "reject"))
+                    cur.execute(
+                        "SELECT assignment_status, human_review_id FROM sunday_school_ai_formation_review_work_orders "
+                        "WHERE slot_id=%s",
+                        (slot,),
+                    )
+                    self.assertEqual(cur.fetchone(), ("COMPLETED_APPROVED", rev_id))
+                    # A newer theology review supersedes the bound approval and reopens the slot
+                    cur.execute(review_sql, (cid, DIGEST, "theology_reviewer", "reject"))
+                    cur.execute(
+                        "SELECT assignment_status, human_review_id FROM sunday_school_ai_formation_review_work_orders "
+                        "WHERE slot_id=%s",
+                        (slot,),
+                    )
+                    self.assertEqual(cur.fetchone(), ("REVOKED_REOPENED", None))
+            finally:
+                conn.rollback()
+
     def test_guarded_rollback_refuses_when_rows_exist_and_succeeds_when_empty(self) -> None:
         down_sql = (MIGRATIONS / "rollback/0252_btps_r1_human_qualification_and_blind_eval.down.sql").read_text()
         up_sql = (MIGRATIONS / "0252_btps_r1_human_qualification_and_blind_eval.sql").read_text()

@@ -226,12 +226,24 @@ def execute_qualification_automation(
                                 f"Protocol {protocol_id!r} already exists with sampling_seed={ex_seed} != {sampling_seed}"
                             )
                         if ex_status == "DRAFT_UNLOCKED":
-                            cur.execute(
-                                "UPDATE sunday_school_ai_formation_blind_protocols "
-                                "SET candidate_commit=%s,model_config_ref=%s "
-                                "WHERE protocol_id=%s AND committee_status='DRAFT_UNLOCKED'",
-                                (candidate_commit, model_config_ref, protocol_id),
-                            )
+                            if ex_commit.strip() != candidate_commit or ex_model != model_config_ref:
+                                cur.execute(
+                                    "SELECT COUNT(*) FROM sunday_school_ai_formation_blind_slots "
+                                    "WHERE protocol_id=%s AND slot_status <> 'NOT_AUTHORED'",
+                                    (protocol_id,),
+                                )
+                                authored_under_old_candidate = cur.fetchone()[0]
+                                if authored_under_old_candidate:
+                                    raise ValueError(
+                                        f"Protocol {protocol_id!r} already has {authored_under_old_candidate} sealed "
+                                        "slot(s) bound to the existing candidate commit/model; refusing to rewrite"
+                                    )
+                                cur.execute(
+                                    "UPDATE sunday_school_ai_formation_blind_protocols "
+                                    "SET candidate_commit=%s,model_config_ref=%s "
+                                    "WHERE protocol_id=%s AND committee_status='DRAFT_UNLOCKED'",
+                                    (candidate_commit, model_config_ref, protocol_id),
+                                )
                             observed_committee_status = "DRAFT_UNLOCKED"
                         else:
                             if ex_commit.strip() != candidate_commit or ex_model != model_config_ref:
@@ -272,19 +284,20 @@ def execute_qualification_automation(
                         (protocol_id,),
                     )
                     br_total = cur.fetchone()[0]
+                    # Verify post-images BEFORE commit so a violated invariant leaves the database unchanged.
+                    core.require(
+                        wo_total == 4135 and wo_prechecked == 4135 and wo_approved == 0 and wo_cases == 1500,
+                        f"Unexpected DB work-order post-image counts: {(wo_total, wo_prechecked, wo_approved, wo_cases)}",
+                    )
+                    core.require(
+                        bs_total == 200 and bs_authored == 0 and br_total == 0,
+                        f"Unexpected DB blind-slot post-image counts: {(bs_total, bs_authored, br_total)}",
+                    )
                 conn.commit()
             except Exception:
                 conn.rollback()
                 raise
 
-        core.require(
-            wo_total == 4135 and wo_prechecked == 4135 and wo_approved == 0 and wo_cases == 1500,
-            f"Unexpected DB work-order post-image counts: {(wo_total, wo_prechecked, wo_approved, wo_cases)}",
-        )
-        core.require(
-            bs_total == 200 and bs_authored == 0 and br_total == 0,
-            f"Unexpected DB blind-slot post-image counts: {(bs_total, bs_authored, br_total)}",
-        )
         protocol_meta["committee_status"] = observed_committee_status
         blind_gate = evaluate_blind_protocol_gate(
             protocol=protocol_meta,

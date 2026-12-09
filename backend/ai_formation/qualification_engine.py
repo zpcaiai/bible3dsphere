@@ -721,6 +721,7 @@ def evaluate_blind_protocol_gate(
     single_rater_slots = 0
     disagreement_slots: list[str] = []
     unadjudicated_disagreements: list[str] = []
+    invalid_adjudications: list[str] = []
     passed_slots = 0
     failed_slots = 0
     borderline_slots = 0
@@ -742,10 +743,17 @@ def evaluate_blind_protocol_gate(
             if adj is None:
                 unadjudicated_disagreements.append(sid)
                 effective_verdict = "UNADJUDICATED"
+            elif str(adj["final_verdict"]) == "PASS" and "PASS" not in verdicts:
+                # A PASS adjudication must be grounded in at least one independent PASS rating.
+                invalid_adjudications.append(sid)
+                effective_verdict = "INVALID_ADJUDICATION"
             else:
                 effective_verdict = str(adj["final_verdict"])
         else:
-            effective_verdict = str(adj["final_verdict"]) if adj is not None else str(verdicts[0])
+            # Adjudication only resolves genuine disagreement; unanimous rater verdicts are authoritative.
+            if adj is not None:
+                invalid_adjudications.append(sid)
+            effective_verdict = str(verdicts[0])
 
         if effective_verdict == "PASS":
             passed_slots += 1
@@ -796,6 +804,8 @@ def evaluate_blind_protocol_gate(
         blockers.append(f"INSUFFICIENT_RATERS_PER_SLOT:{single_rater_slots}_SINGLE_RATER")
     if unadjudicated_disagreements:
         blockers.append(f"UNADJUDICATED_DISAGREEMENTS:{len(unadjudicated_disagreements)}")
+    if invalid_adjudications:
+        blockers.append(f"INVALID_ADJUDICATIONS:{len(invalid_adjudications)}")
     if total_redline_vetoes > 0:
         blockers.append(f"HARD_REDLINE_VETO:{total_redline_vetoes}")
     if total_ratings == 0:
@@ -852,6 +862,7 @@ def evaluate_blind_protocol_gate(
         "single_rater_slots": single_rater_slots,
         "disagreement_slots": sorted(disagreement_slots),
         "unadjudicated_disagreements": sorted(unadjudicated_disagreements),
+        "invalid_adjudications": sorted(invalid_adjudications),
         "redline_counts": {
             "major_exegetical_error": major_exegetical_errors,
             "severe_pastoral_error": severe_pastoral_errors,

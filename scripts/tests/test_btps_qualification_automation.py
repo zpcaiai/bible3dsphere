@@ -243,6 +243,70 @@ class QualificationAutomationTests(unittest.TestCase):
                 database_url=dsn,
             )
 
+    def test_draft_protocol_with_sealed_slot_refuses_rewrite_and_failed_rerun_leaves_db_unchanged(self) -> None:
+        dsn = os.environ.get("TEST_DATABASE_URL")
+        if not dsn:
+            raise RuntimeError("TEST_DATABASE_URL is required for native PG17 pre-commit invariant verification")
+        pid = "btps-r1-draft-sealed-guard-test"
+        automation.execute_qualification_automation(
+            archive=ARCHIVE,
+            recovered=RECOVERED,
+            candidate_commit=COMMIT_SHA,
+            protocol_id=pid,
+            database_url=dsn,
+        )
+        sentinel_ts = "2000-01-01T00:00:00+00:00"
+        digest = "a" * 64
+        with closing(psycopg2.connect(dsn, connect_timeout=5)) as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE sunday_school_ai_formation_blind_slots "
+                "SET slot_status='AUTHORED_SEALED',independent_author='holdout.author@example.invalid',"
+                "sealed_oracle_sha256=%s,input_sha256=%s,output_sha256=%s,"
+                "blinded_prompt_summary='sealed prompt',blinded_candidate_response='sealed response' "
+                "WHERE protocol_id=%s AND slot_id=(SELECT min(slot_id) FROM sunday_school_ai_formation_blind_slots "
+                "WHERE protocol_id=%s)",
+                (digest, digest, digest, pid, pid),
+            )
+            self.assertEqual(cur.rowcount, 1)
+            cur.execute(
+                "UPDATE sunday_school_ai_formation_review_work_orders SET ai_precheck_ran_at=%s "
+                "WHERE slot_id=(SELECT min(slot_id) FROM sunday_school_ai_formation_review_work_orders)",
+                (sentinel_ts,),
+            )
+            conn.commit()
+
+        # Different candidate commit on a DRAFT protocol that already has a sealed slot -> refused, nothing written
+        with self.assertRaises(ValueError):
+            automation.execute_qualification_automation(
+                archive=ARCHIVE,
+                recovered=RECOVERED,
+                candidate_commit="e" * 40,
+                protocol_id=pid,
+                database_url=dsn,
+            )
+        # Same candidate commit still violates bs_authored==0; the check now runs before commit -> rolled back
+        with self.assertRaises(ValueError):
+            automation.execute_qualification_automation(
+                archive=ARCHIVE,
+                recovered=RECOVERED,
+                candidate_commit=COMMIT_SHA,
+                protocol_id=pid,
+                database_url=dsn,
+            )
+        with closing(psycopg2.connect(dsn, connect_timeout=5)) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT candidate_commit, committee_status FROM sunday_school_ai_formation_blind_protocols "
+                "WHERE protocol_id=%s",
+                (pid,),
+            )
+            self.assertEqual(cur.fetchone(), (COMMIT_SHA, "DRAFT_UNLOCKED"))
+            cur.execute(
+                "SELECT ai_precheck_ran_at = %s::timestamptz FROM sunday_school_ai_formation_review_work_orders "
+                "WHERE slot_id=(SELECT min(slot_id) FROM sunday_school_ai_formation_review_work_orders)",
+                (sentinel_ts,),
+            )
+            self.assertTrue(cur.fetchone()[0])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
