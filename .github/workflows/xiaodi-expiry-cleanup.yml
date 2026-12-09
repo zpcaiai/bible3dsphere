@@ -34,15 +34,18 @@ jobs:
 
       - name: Execute dedicated BYPASSRLS expiry cleanup
         env:
-          JDT_MAINTENANCE_DATABASE_URL: ${{ secrets.JDT_MAINTENANCE_DATABASE_URL }}
+          # Dedicated maintenance DSN wins; otherwise reuse the repository's existing
+          # operator Neon secret. Only this CI job uses it; the Web/API keep the
+          # ordinary NOBYPASSRLS JDT_DATABASE_URL role.
+          JDT_MAINTENANCE_DATABASE_URL: ${{ secrets.JDT_MAINTENANCE_DATABASE_URL || secrets.NEON_DATABASE_URL }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           if [ -z "$JDT_MAINTENANCE_DATABASE_URL" ]; then
             if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-              echo "::error title=Missing maintenance secret::Configure repository secret JDT_MAINTENANCE_DATABASE_URL."
+              echo "::error title=Missing maintenance secret::Configure repository secret JDT_MAINTENANCE_DATABASE_URL (or NEON_DATABASE_URL)."
               exit 1
             fi
-            echo "::warning title=Xiaodi expiry cleanup unconfigured::Configure repository secret JDT_MAINTENANCE_DATABASE_URL to enable hourly physical purge."
+            echo "::warning title=Xiaodi expiry cleanup unconfigured::Configure repository secret JDT_MAINTENANCE_DATABASE_URL (or NEON_DATABASE_URL) to enable hourly physical purge."
             exit 0
           fi
           PYTHONPATH=backend python -m scripts.purge_xiaodi_expired
