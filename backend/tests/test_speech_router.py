@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -7,6 +9,14 @@ from fastapi.testclient import TestClient
 from routers import speech
 
 pytestmark = pytest.mark.no_db
+
+
+@pytest.fixture(autouse=True)
+def isolate_deepgram_credentials(monkeypatch):
+    monkeypatch.delenv("DEEPGRAM_API_KEY", raising=False)
+    monkeypatch.delenv("VITE_DEEPGRAM_API_KEY", raising=False)
+    # Settings cache the import-time credential before individual tests run.
+    monkeypatch.setattr(speech, "settings", replace(speech.settings, deepgram_api_key=""))
 
 
 def _client() -> TestClient:
