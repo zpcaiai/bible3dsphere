@@ -34,8 +34,9 @@ class BootstrapTest(unittest.TestCase):
             cmd = [sys.executable, str(base / gate.POLICY_DIR / "check_governance.py"),
                    "all", "--candidate", str(head), "--trusted", str(base)]
 
-            def verify(code, expected):
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=40, env=env)
+            def verify(code, expected, *approval_args):
+                proc = subprocess.run([*cmd, *approval_args], capture_output=True,
+                                      text=True, timeout=40, env=env)
                 self.assertEqual(proc.returncode, code, proc.stdout + proc.stderr)
                 self.assertIn(expected, proc.stdout + proc.stderr)
 
@@ -69,6 +70,39 @@ class BootstrapTest(unittest.TestCase):
             (head / gate.PROFILE).write_text('{"jsx": false, "repository": "other"}')
             commit(head)
             verify(1, "PROTECTED_BLOB_CHANGED")
+
+            # Make a real, reviewable transition to an allowlisted protected path.
+            shutil.copyfile(base / gate.PROFILE, head / gate.PROFILE)
+            workflow = head / gate.WORKFLOW
+            workflow.write_bytes(workflow.read_bytes() + b"\n# Approved fixture transition\n")
+            manifest["pinned"][gate.WORKFLOW] = "sha256:" + hashlib.sha256(workflow.read_bytes()).hexdigest()
+            (head / gate.human.MANIFEST).write_text(json.dumps(manifest))
+            commit(head)
+            candidate_sha = gate.human.git(head, "rev-parse", "HEAD")
+            context = {
+                "repository": f"zpcaiai/{profile['repository']}",
+                "pr": 999,
+                "head": candidate_sha,
+                "candidate": candidate_sha,
+                "base": gate.human.git(base, "rev-parse", "HEAD"),
+                "mode": "pr",
+            }
+            context_file, request = workspace / "context.json", workspace / "approval.json"
+            context_file.write_bytes(gate.human.canonical(context))
+            request.write_bytes(gate.human.canonical(gate.human.prepare(head, base, context, "fixture")))
+            subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n",
+                            gate.human.NAMESPACE, str(request)],
+                           check=True, capture_output=True, timeout=15)
+            approval = ("--human-context", str(context_file), "--human-approval", str(request),
+                        "--human-signature", str(request) + ".sig")
+            with self.subTest("unsigned transition"):
+                verify(1, "CANDIDATE_MANIFEST_NOT_APPROVED")
+            with self.subTest("signed exact transition"):
+                verify(0, '"issuer": "fixture"', *approval)
+            with self.subTest("signed transition after head changed"):
+                (head / "new-head.md").write_text("The grant cannot move to a new commit.\n")
+                commit(head)
+                verify(1, "ACTUAL_GIT_SHA_MISMATCH", *approval)
 
 
 if __name__ == "__main__":
