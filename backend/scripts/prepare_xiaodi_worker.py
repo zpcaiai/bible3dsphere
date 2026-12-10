@@ -30,9 +30,10 @@ def prepare(output):
             manifest['files'].append({'source':source,'target':target,'sha256':digest})
         # LiveKit discovers Python projects from a root dependency entrypoint,
         # even when the Dockerfile installs the isolated nested requirements.
-        # Delegate to those exact bytes rather than duplicating dependencies.
+        # The CLI scans this file for livekit-agents without following -r. Copy
+        # the same source bytes so there is still only one dependency authority.
         entrypoint = output / 'requirements.txt'
-        entrypoint.write_text('-r backend/digital_human/requirements-agent.txt\n')
+        shutil.copyfile(output / 'backend/digital_human/requirements-agent.txt', entrypoint)
         manifest['dependencyEntrypoint'] = {
             'path': 'requirements.txt',
             'sha256': hashlib.sha256(entrypoint.read_bytes()).hexdigest(),

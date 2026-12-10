@@ -26,7 +26,9 @@ def test_bundle_has_digest_bound_root_dependency_entrypoint_for_livekit_cli(tmp_
     manifest = prepare(output)
     entrypoint = output / 'requirements.txt'
     assert entrypoint.is_file() and not entrypoint.is_symlink()
-    assert entrypoint.read_text() == '-r backend/digital_human/requirements-agent.txt\n'
+    assert entrypoint.read_bytes() == (
+        ROOT / 'backend/digital_human/requirements-agent.txt'
+    ).read_bytes()
     assert manifest['dependencyEntrypoint'] == {
         'path': 'requirements.txt',
         'sha256': hashlib.sha256(entrypoint.read_bytes()).hexdigest(),
