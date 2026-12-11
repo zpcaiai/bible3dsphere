@@ -33,12 +33,12 @@ It is awaiting the first independently installed trust baseline.
    the project profile and the trusted workflow on the exact candidate commit.
    The Web parser is Babel 7.29.2 from the package-lock digest, with npm archive
    SHA-512 `4GgRzy/+fsBa72/RZVJmGKPmZu9Byn8o4MoLpmNe1m8ZfYnz5emHLQz3U4gLud6Zwl0RZIcgiLD7Uq7ySFuDLA==`.
-2. In organization **Settings → Actions → Runner groups**, authorize the two
-   repositories and the reviewed workflows for an isolated, preferably
-   ephemeral runner labeled `self-hosted`, `Linux`, `X64`, and
-   `elmos-ci-ubuntu-2404`. Require OpenSSH, an Actions-compatible runner
-   version, and Node 20 or later on PATH for the Web parser. Do not grant
-   production secrets or share a runner that executes untrusted builds.
+2. In repository **Settings → Actions → General**, confirm GitHub Actions runs
+   the reviewed workflows on ephemeral GitHub-hosted `ubuntu-24.04` Linux x64
+   runners with read-only `GITHUB_TOKEN` permissions (`contents: read`,
+   `pull-requests: read`) and `persist-credentials: false`. Require Python 3.12,
+   OpenSSH, and Node 20 or later on PATH for the Web parser. Do not expose
+   production secrets or signing keys to the governance workflow.
 3. Independently approve the first baseline. Add an explicit reviewed
    `certification/governance-human-allowed-signers` entry using an independently
    controlled Ed25519 public key. Keep the private key outside CI and the
@@ -80,4 +80,4 @@ PY
    back-end SHAs in Web #38 from the observed HF release before its final CI.
 
 Sources: [upstream trust installation](https://github.com/zpcaiai/elmos/blob/42d1cc8c90be12af8b0fb8dba11433657b3dbd7d/docs/agent-governance/HUMAN_DIGEST_ACCEPTANCE.md),
-[runner-group access](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/manage-access).
+[GitHub-hosted runners](https://docs.github.com/en/actions/using-github-hosted-runners/using-github-hosted-runners/about-github-hosted-runners).

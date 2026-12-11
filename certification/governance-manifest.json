@@ -1,10 +1,10 @@
 {
   "schema": 1,
   "pinned": {
-    ".github/workflows/agent-governance.yml": "sha256:dce0077d5f1af2ab85853c8147bb942063df02399db407a9b0567d7e1afdd80d",
+    ".github/workflows/agent-governance.yml": "sha256:276ca3bf2221973ab674da785b216fded1f4ed809ab54d3698f9f37964fcc591",
     "certification/governance-human-allowed-signers": "sha256:80e81102babbbc9d70129e90cad5ea30d8fd47855887b5c1b5a810c1ca8f54a2",
     "certification/strict_zero_fake_industrial_evaluator.py": "sha256:4d92d97340eef9003d069dfe0c1a66b4d8ca19b14335e0f2e77df0a34371e4dd",
-    "docs/agent-governance-bootstrap.md": "sha256:ec01bc5d99cd637326c42e02280f59c7c23bfc67b85093360aa52b0b2370c2a3",
+    "docs/agent-governance-bootstrap.md": "sha256:9d45e7580f49ea1508f70ca2748ddda617f96d0d3eb35f7509b7c98739d0900a",
     "scripts/agent_governance/check_governance.py": "sha256:547bf09e38f5b9b300f3cf38892fbc5d229afe933b200ec92a21b61639d5f881",
     "scripts/agent_governance/human_approval.py": "sha256:d0a75af9c7e06433bc32ba98509a74ccf9cffb2fc82fadb66da9709c1e7bdb42",
     "scripts/agent_governance/maintenance_ci.py": "sha256:430438bb9e8917d57969e547fa333bf2d5004597e70c97a2cebda8fd4e47b1a9",
