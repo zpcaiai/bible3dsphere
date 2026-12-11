@@ -119,8 +119,10 @@ def check_database(dsn=None, *, expected_binding=None, require_binding=False):
     if not dsn:
         return {'ready': False, 'readOnly': True, 'state': 'DATABASE_NOT_CONFIGURED'}
     try:
+        # Preserve startup options: replacing them can make this preflight pass
+        # a DSN that the actual runtime cannot connect with (notably poolers).
+        # inspect_connection sets readonly before issuing any catalog SQL.
         with closing(psycopg2.connect(dsn, connect_timeout=8,
-                                      options='-c default_transaction_read_only=on',
                                       application_name='xiaodi-readonly-preflight')) as conn:
             return inspect_connection(conn, expected_binding)
     except (psycopg2.Error, ValueError, OSError):

@@ -21,6 +21,23 @@ def test_allowlisted_bundle_preserves_original_source_and_refuses_overwrite(tmp_
     assert (output/'worker-bundle.json').exists()
 
 
+def test_bundle_has_digest_bound_root_dependency_entrypoint_for_livekit_cli(tmp_path):
+    output = tmp_path / 'worker'
+    manifest = prepare(output)
+    entrypoint = output / 'requirements.txt'
+    assert entrypoint.is_file() and not entrypoint.is_symlink()
+    assert entrypoint.read_bytes() == (
+        ROOT / 'backend/digital_human/requirements-agent.txt'
+    ).read_bytes()
+    assert manifest['dependencyEntrypoint'] == {
+        'path': 'requirements.txt',
+        'sha256': hashlib.sha256(entrypoint.read_bytes()).hexdigest(),
+    }
+    assert (output / 'backend/digital_human/requirements-agent.txt').read_bytes() == (
+        ROOT / 'backend/digital_human/requirements-agent.txt'
+    ).read_bytes()
+
+
 def test_actual_packaged_worker_cli_imports_sdk_without_cloud_credentials(tmp_path):
     output=tmp_path/'worker';prepare(output)
     env={k:v for k,v in os.environ.items() if not k.startswith('LIVEKIT')}

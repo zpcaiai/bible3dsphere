@@ -1,4 +1,5 @@
 """Server-bound private playback grants, not publication or theological approval."""
+import asyncio
 import hashlib
 import json
 import os
@@ -146,6 +147,12 @@ async def synthesize_private(store, user, *, token, text, confirmed, client=None
             result = response.content
         finish_receipt(store, user, receipt_id, "CONSUMED")
         return result
+    except asyncio.CancelledError as cancelled:
+        try:
+            finish_receipt(store, user, receipt_id, "FAILED")
+        except Exception as cleanup_error:
+            raise cancelled from cleanup_error
+        raise
     except (httpx.HTTPError, ValueError):
         finish_receipt(store, user, receipt_id, "FAILED")
         raise HTTPException(502, "语音生成失败，请保留文字；本次没有可播放音频") from None
