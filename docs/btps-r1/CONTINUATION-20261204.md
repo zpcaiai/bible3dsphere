@@ -1894,3 +1894,95 @@ and audited through a separate read-only adversarial subagent:
      `200` blind evaluation slots = `0` completed) remain unfabricated and open
      alongside protected S02 SQLite authority, original range-text serializer
      recovery, live browser/device UAT, and independent E4/E5 release signoff.
+
+
+## Industrial R1-12 & R1-13 Automation Infrastructure (2026-12-06): 4,135 Work-Order AI Pre-Audit & 200-Slot Blind-Evaluation Engine
+
+1. **Scope & Non-Fabrication Invariant (`AGENTS.md` + `btps-human-qualification/SKILL.md`)**:
+   - Implements the complete PostgreSQL 17 schema (`0252`), deterministic 5-role
+     AI risk pre-audit engine, 200-slot stratified blind-evaluation statistical &
+     blinding engine (`E01`–`E10` weights, independent hard redline veto, exact
+     dual-rater Cohen's $\kappa$, fixed-$k$ multi-rater Fleiss' $\kappa$, Wilson 95%
+     confidence intervals), FastAPI endpoints, and batch automation CLI
+     `scripts/run_btps_qualification_automation.py`.
+   - Enforces non-fabrication at database `CHECK`/trigger, Python engine, Pydantic
+     contract, FastAPI route, and CLI levels: AI pre-checks are strictly advisory
+     (`ai_advisory_only=True`, `counts_as_human_approval=False`) and can never
+     transition a slot to `COMPLETED_*` without a genuine `event_seq`-sequenced
+     human review row; `human_approved_slots=0/4,135`, `blind_rated_slots=0/200`,
+     `published_btps_rows=0`, `release_gate=BLOCK`, and
+     `certification=NOT_CERTIFIED` remain strictly intact.
+
+2. **Slices 1–4 (`btps-r1-qualification-s1-s4-01a23b3f`, Post-Adversarial-Audit Hardened)**:
+   - **Slice 1 (`QUAL-S1-PG17-SCHEMA-0252`)**: Adds
+     `backend/migrations/0252_btps_r1_human_qualification_and_blind_eval.sql`
+     (with `0249` `erase_user_data` redaction across all 5 tables, partial unique
+     active-evaluator index allowing dual co-rater erasure, pre-lock rating block,
+     post-lock protocol immutability, post-seal slot immutability, and score-verdict
+     coherence `CHECK`), guarded
+     `backend/migrations/rollback/0252_btps_r1_human_qualification_and_blind_eval.down.sql`,
+     and `backend/tests/test_btps_qualification_schema.py` (`6/6` native PG17.5
+     cases, `0` `erasure_coverage_gaps()`, DP `receipt_id=2ada5bd3cff98532b4956aaf`).
+   - **Slice 2 (`QUAL-S2-ENGINE-AND-CONTRACTS`)**: Adds
+     `backend/ai_formation/qualification_engine.py` (including effective per-slot
+     `>= 95%` pass-rate enforcement, score-verdict-boolean coherence check, and
+     canonical `evaluator_identity` axis pairing for dual-rater Cohen's $\kappa$),
+     extends `backend/ai_formation/contracts.py`, and verifies `16/16` mathematical
+     & contract tests in `backend/tests/test_qualification_engine.py` (DP
+     `receipt_id=1d6093a01726f024eba7e3a5`).
+   - **Slice 3 (`QUAL-S3-FASTAPI-ROUTES-AND-NATIVE-PG17`)**: Wires 9 authenticated,
+     cursor-locked qualification & blind-evaluation routes into
+     `backend/routers/ai_formation.py` (blocking superseded review replay,
+     pre-lock ratings/views, protocol-creator conflicts, and live `/report`
+     peer-rating unblinding) and verifies `11/11` real Uvicorn HTTP + private
+     PG17.5 + column-minimal `NOBYPASSRLS` tests in
+     `backend/tests/native_scenario/test_qualification_and_blind_eval_api.py`
+     (DP `receipt_id=095eeca2bb5ef2e90ddb6436`).
+   - **Slice 4 (`QUAL-S4-4135-AND-200-AUTOMATION-CLI-AND-DOCS`)**: Adds
+     `scripts/run_btps_qualification_automation.py` (refusing post-lock protocol
+     overwrite) and `scripts/tests/test_btps_qualification_automation.py` (`7/7`
+     cases), executing automated 5-role AI risk pre-checks across all
+     `4,135 / 4,135` BTPS slots (`827` latest assets × `5` roles; `1,500` case
+     subset; `107` `MISSING_PUBLICATION_ALLOWED_FLAG` historical omissions flagged
+     deterministically) and materializing all `200` stratified holdout
+     blind-evaluation slots (`50/50/30/30/20/20`) into PostgreSQL 17 with `0`
+     fabricated human signoffs.
+
+3. **Re-audit remediation round 2 (`btps-r1-qualification-remediation-r2-01a23b3f`)**:
+   An independent read-only re-audit confirmed the five round-1 fixes except one
+   residual bypass, and reported four findings, all remediated here:
+   - **P1-A (dual control)**: a single release authority could adjudicate a
+     unanimous non-PASS slot (or a BORDERLINE-vs-FAIL disagreement) to PASS and
+     satisfy the `>= 95%` slot pass gate. Now rejected in three layers:
+     `btps_r1_blind_adjudication_insert_guard` requires genuine disagreement
+     (`count(DISTINCT categorical_verdict) >= 2`) and at least one independent PASS
+     rating for a PASS final verdict; `adjudicate_blind_slot` returns `409` for the
+     same cases; `evaluate_blind_protocol_gate` ignores adjudications on unanimous
+     slots and records `INVALID_ADJUDICATIONS` as a blocker.
+   - **P2-A (stale ledger)**: a superseding same-role review now reopens any bound
+     `COMPLETED_*` work order (`REVOKED_REOPENED`, `human_review_id = NULL`) via the
+     `btps_r1_wo_supersede_on_review` AFTER INSERT trigger. Deployment note: this
+     trigger is `SECURITY INVOKER`; the runtime role that inserts reviews must hold
+     `SELECT` and `UPDATE (assignment_status, human_review_id, updated_at)` on
+     `sunday_school_ai_formation_review_work_orders`, otherwise review insertion
+     fails closed with `42501` rather than leaving a stale approval.
+   - **P2-B (CLI)**: `run_btps_qualification_automation.py` refuses to rewrite the
+     candidate commit/model of a DRAFT protocol that already has a sealed slot, and
+     verifies all post-image invariants before `COMMIT`, so a violation rolls back.
+     The CLI remains a pre-audit materializer: once genuine human approvals or
+     sealed slots exist, its zero-approval/zero-authored invariants make reruns
+     fail closed by design.
+   - **P3-A (seal payload)**: `chk_btps_blind_slot_seal` requires non-empty
+     blinded prompt/response on sealed slots and forbids them on unauthored slots.
+   - **P3-R2 (bind/review race, found by the round-2 re-audit)**:
+     `bind_review_work_order` now takes `FOR SHARE NOWAIT` on the content row before
+     resolving `_latest_reviews`, which conflicts with `review_content`'s
+     `FOR UPDATE NOWAIT` and the `0251` counter update, so a bind racing an
+     in-flight superseding review fails closed with `409` instead of completing
+     against a superseded review.
+
+   Boundaries unchanged: `human_approved_slots = 0 / 4,135`,
+   `human_rated_slots = 0 / 200`, `published_btps_rows = 0`, `release_gate = BLOCK`,
+   `certification = NOT_CERTIFIED`; AI pre-checks stay advisory only. Genuine
+   five-role human review, independent blind rating/adjudication, committee lock,
+   and independent E4/E5 release signoff remain human-only and NOT_RUN.
