@@ -176,6 +176,18 @@ class ChatBody(BaseModel):
         return self
 
 
+class GuestChatBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    consent: StrictBool = False
+    messages: List[Msg] = Field(min_length=1, max_length=7)
+
+    @model_validator(mode="after")
+    def validate_content_bounds(self):
+        if any(m.role == "user" and len(m.content) > 4000 for m in self.messages):
+            raise ValueError("消息超出长度限制")
+        return self
+
+
 @router.get("/meta")
 def get_meta() -> dict:
     return {"ok": True, "configured": _configured(), "jdtConfigured": jdt.configured(),
@@ -323,6 +335,15 @@ def jdt_tool_catalog(request: Request) -> dict:
 @limiter.limit("12/minute")
 def jdt_tool_execute(request: Request, body: JdtToolBody) -> dict:
     return execute_tool(_store(), _user(request), body.tool, body.arguments, search_consent=body.searchConsent)
+
+
+@router.post("/jdt/guest/chat")
+@limiter.limit("12/minute")
+@limiter.limit("60/minute", key_func=lambda: "linger-guest-chat")
+def jdt_guest_chat(request: Request, body: GuestChatBody) -> dict:
+    if not body.consent:
+        raise HTTPException(403, "请先同意将本轮对话发送给 AI 服务处理")
+    return jdt.respond([m.model_dump() for m in body.messages])
 
 
 @router.post("/chat")
