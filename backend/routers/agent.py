@@ -21,7 +21,7 @@ import jdt_avatar
 from core.deps import acquire_conn, release_conn
 from jdt_database import DedicatedJdtConnections, memory_store
 from jdt_tools import TOOLS, execute_tool
-from jdt_speech import issue_receipt, synthesize_private, voice_profile, voice_ready
+from jdt_speech import display_voice_profile, issue_receipt, synthesize_private, voice_ready
 
 try:
     from backend.core.config import settings as _settings
@@ -103,7 +103,7 @@ def _user(request):
 def _store():
     store = _state.get("memory_store")
     if store is None:
-        raise HTTPException(503, "小迪服务尚未初始化")
+        raise HTTPException(503, "灵儿服务尚未初始化")
     return store
 
 
@@ -231,7 +231,7 @@ def jdt_runtime(request: Request) -> dict:
     except HTTPException:
         database_ready = False
     return {"databaseReady": database_ready,
-            "voice": {"configured": voice_ready(), "profile": voice_profile(), "runtimeVerified": False,
+            "voice": {"configured": voice_ready(), "profile": display_voice_profile(), "runtimeVerified": False,
                       "timingKind": "PROVIDER_CHARACTER_ALIGNMENT", "phonemeVisemes": False,
                       "reviewPolicy": "EXACT_ANSWER_PRIVATE_CONFIRMATION_OR_INDEPENDENT_REVIEW"},
             "speechInput": {"uploadConfigured": _configured_secret(getattr(_settings, "deepgram_api_key", "")), "runtimeVerified": False},

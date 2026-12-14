@@ -102,8 +102,8 @@ def test_unbounded_non_source_context_fails_before_provider(protocol_server):
 def test_registered_and_real_http_context(client, protocol_server):
     meta = client.get("/api/agent/meta").json()
     assert meta["jdtConfigured"] is True
-    assert meta["jdt"]["name"] == "小迪"
-    assert "我是小迪" in meta["jdt"]["opening"]
+    assert meta["jdt"]["name"] == "灵儿"
+    assert "我是灵儿" in meta["jdt"]["opening"]
     assert {a["key"] for a in meta["agents"]} == {"spurgeon", "lloydjones"}
     messages = [
         {"role": "user", "content": "我每周有三小时学编程"},
@@ -120,7 +120,7 @@ def test_registered_and_real_http_context(client, protocol_server):
     request = protocol_server["requests"][0]
     assert request["messages"][1:] == messages
     assert request["messages"][0]["role"] == "system"
-    assert "小迪" in request["messages"][0]["content"]
+    assert "灵儿" in request["messages"][0]["content"]
     assert "JDT" not in request["messages"][0]["content"]
     assert request["model"] == "protocol-fixture"
 

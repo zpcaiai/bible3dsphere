@@ -44,7 +44,7 @@ class JdtMemoryStore:
     @contextmanager
     def transaction(self, user):
         if not self.get_db or not self.release_db:
-            raise HTTPException(503, "小迪的数据库能力尚未配置")
+            raise HTTPException(503, "灵儿的数据库能力尚未配置")
         email, tenant = identity(user)
         conn = None
         try:
@@ -55,7 +55,7 @@ class JdtMemoryStore:
                 cur.execute("SELECT NOT (rolsuper OR rolbypassrls) FROM pg_catalog.pg_roles WHERE rolname=current_user")
                 role = cur.fetchone()
                 if role is None or role[0] is not True:
-                    raise HTTPException(503, "小迪的数据库暂不可用，本次未确认完成")
+                    raise HTTPException(503, "灵儿的数据库暂不可用，本次未确认完成")
                 cur.execute("SELECT set_config('app.jdt_owner',%s,true),set_config('app.jdt_tenant',%s,true)", (email, tenant))
                 yield cur, email, tenant
             conn.commit()
@@ -66,7 +66,7 @@ class JdtMemoryStore:
         except Exception:
             if conn is not None:
                 conn.rollback()
-            raise HTTPException(503, "小迪的数据库暂不可用，本次未确认完成") from None
+            raise HTTPException(503, "灵儿的数据库暂不可用，本次未确认完成") from None
         finally:
             if conn is not None:
                 self.release_db(conn)
