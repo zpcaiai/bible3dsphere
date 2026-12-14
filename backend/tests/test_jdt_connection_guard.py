@@ -106,7 +106,7 @@ def test_privileged_effective_role_denied_before_business_rows(pooled, privilege
             else:
                 store.audit(ONE, 'calculator', {'expression': '2+2'}, 'STARTED')
         assert denied.value.status_code == 503
-        assert denied.value.detail == '小迪的数据库暂不可用，本次未确认完成'
+        assert denied.value.detail == '灵儿的数据库暂不可用，本次未确认完成'
         assert role not in denied.value.detail and ONE['email'] not in denied.value.detail
         with admin.cursor() as cur:
             for table in TABLES:

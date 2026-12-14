@@ -17,6 +17,10 @@ def test_known_default_is_preset_but_no_exclusivity_or_license_approval_is_fabri
     assert profile['voiceKind']=='PROVIDER_PRESET' and profile['clonedPerson'] is False
     assert profile['exclusive'] is None
     assert profile['rightsReviewState']=='OPERATOR_REVIEW_REQUIRED'
+    digest = speech.profile_digest()
+    display = speech.display_voice_profile()
+    assert display == {**profile, 'name': '灵儿标准音色'}
+    assert speech.profile_digest() == digest
     assert speech.voice_ready()
 
 
@@ -26,6 +30,7 @@ def test_custom_id_and_label_are_bound_to_profile_without_false_clone_claim(monk
     monkeypatch.setenv('JDT_VOICE_DISPLAY_NAME','小迪原创候选音色')
     profile=speech.voice_profile()
     assert profile['voiceId']=='custom_voice_123' and profile['name']=='小迪原创候选音色'
+    assert speech.display_voice_profile() == {**profile, 'name': '灵儿原创候选音色'}
     assert profile['voiceKind']=='CONFIGURED_VOICE' and profile['clonedPerson'] is None
     assert speech.profile_digest()!=before
     first=speech.profile_digest();monkeypatch.setenv('JDT_ELEVENLABS_MODEL','eleven_turbo_v2_5')

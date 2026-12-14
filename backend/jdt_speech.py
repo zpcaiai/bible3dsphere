@@ -54,6 +54,14 @@ def voice_profile(environ=None):
             "voiceSettings": {"stability": 0.6, "similarity_boost": 0.8, "style": 0.2, "speed": 0.96}}
 
 
+def display_voice_profile():
+    # A display name change must leave signed playback and reviewed voice bindings valid.
+    profile = voice_profile()
+    if profile["name"].startswith("小迪"):
+        profile["name"] = profile["name"].replace("小迪", "灵儿", 1)
+    return profile
+
+
 def voice_ready(environ=None):
     env = os.environ if environ is None else environ
     api_key = (
@@ -91,7 +99,7 @@ def issue_receipt(store, user, question, answer):
             (id,token_sha256,owner_email,tenant_id,answer_sha256,voice_sha256,review_state)
             VALUES (%s,%s,%s,%s,%s,%s,%s)""", (receipt_id, digest(token), email, tenant, digest(answer), profile_digest(), review))
     return {"available": allowed, "receiptId": receipt_id, "token": token,
-            "reviewState": review, "expiresIn": 300, "voiceProfile": voice_profile(),
+            "reviewState": review, "expiresIn": 300, "voiceProfile": display_voice_profile(),
             "scope": "PRIVATE_PLAYBACK_ONLY", "contentPublished": False}
 
 
@@ -123,7 +131,7 @@ def finish_receipt(store, user, receipt_id, state):
 
 async def synthesize_private(store, user, *, token, text, confirmed, client=None, with_timing=False):
     if not voice_ready():
-        raise HTTPException(503, "小迪音色服务尚未配置")
+        raise HTTPException(503, "灵儿音色服务尚未配置")
     receipt_id = consume_receipt(store, user, token=token, text=text, confirmed=confirmed)
     profile = voice_profile()
     owned = client is None

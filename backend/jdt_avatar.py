@@ -1,4 +1,4 @@
-"""Reviewed Xiaodi assets and server-only LiveSpeak authentication.
+"""Reviewed Ling’er assets and server-only LiveSpeak authentication.
 
 raw_stream presents the same generated audio; it never asks the avatar to write
 or synthesize another answer. Configuration is not provider runtime acceptance.
@@ -75,13 +75,13 @@ async def mint_token(*, expected_voice_digest, client=None, environ=None):
     env = os.environ if environ is None else environ
     config = runtime_config(environ=environ)
     if not config['configured']:
-        raise HTTPException(503, '小迪口型播放服务或审核资产尚未配置')
+        raise HTTPException(503, '灵儿口型播放服务或审核资产尚未配置')
     if expected_voice_digest != config['voiceProfileSha256']:
         raise HTTPException(409, '音色配置已变化，请重新连接口型播放')
     client_id = _configured_secret(env.get('DIGITAL_HUMAN_METAPERSON_CLIENT_ID', ''))
     secret = _configured_secret(env.get('DIGITAL_HUMAN_METAPERSON_CLIENT_SECRET', ''))
     if not client_id or not secret:
-        raise HTTPException(503, '小迪口型播放服务或审核资产尚未配置')
+        raise HTTPException(503, '灵儿口型播放服务或审核资产尚未配置')
     owned = client is None
     client = client or httpx.AsyncClient(timeout=8, follow_redirects=False)
     try:
@@ -102,7 +102,7 @@ async def mint_token(*, expected_voice_digest, client=None, environ=None):
             raise ValueError('invalid temporary credential')
         return {'accessToken': token, 'expiresIn': expires, 'runtime': config}
     except (httpx.HTTPError, ValueError, TypeError, AttributeError):
-        raise HTTPException(503, '小迪口型播放认证失败，已保留文字与普通语音') from None
+        raise HTTPException(503, '灵儿口型播放认证失败，已保留文字与普通语音') from None
     finally:
         if owned:
             await client.aclose()

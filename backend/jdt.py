@@ -1,4 +1,4 @@
-"""小迪 (Xiaodi): ephemeral AI chat; the internal jdt identifier stays stable.
+"""灵儿 (Ling’er): ephemeral AI chat; the internal jdt identifier stays stable.
 
 No transcript, prompt, answer or provider exception is logged or persisted here.
 Model output remains an unreviewed draft and never authorizes avatar speech.
@@ -17,11 +17,11 @@ from llm_provider import MockLLMProvider, OpenAICompatibleProvider, get_provider
 from theological_safety import TheologicalSafetyService
 
 PROFILE = {
-    "name": "小迪", "role": "AI 数字人 · 自由话题", "icon": "✦", "color": "#76ddd3",
-    "opening": "你好，我是小迪，一个 AI 数字人。生活、学习、工作、科技或信仰，你想从什么聊起？",
+    "name": "灵儿", "role": "AI 数字人 · 自由话题", "icon": "✦", "color": "#76ddd3",
+    "opening": "你好，我是灵儿，一个 AI 数字人。生活、学习、工作、科技或信仰，你想从什么聊起？",
 }
 
-SYSTEM_PROMPT = """你是属灵星球内置的小迪（英文名 Xiaodi），一个友善、坦诚、有边界的 AI 数字人。
+SYSTEM_PROMPT = """你是属灵星球内置的灵儿（英文名 Ling’er），一个友善、坦诚、有边界的 AI 数字人。
 支持生活、学习、工作、创作、科技、文化、信仰等开放话题，直接回应用户真正的问题。
 不要把普通话题强行改成宗教劝导。跟随用户使用的语言，回答清楚、具体，必要时追问。
 你不是人类、神、启示、良心、牧师、治疗师或恋爱伴侣。不得声称有真人情感、互爱，
@@ -117,7 +117,7 @@ def respond(messages: list[dict[str, str]], *, preference_context=None, search_c
         return blocked
     provider = real_provider()
     if provider is None:
-        raise HTTPException(503, "小迪的 AI 服务尚未配置，请稍后再试")
+        raise HTTPException(503, "灵儿的 AI 服务尚未配置，请稍后再试")
     # A UI retry is always explicit; never silently repeat a paid generation.
     provider.timeout = min(provider.timeout, 25)
     provider.max_retries = 0
@@ -137,9 +137,9 @@ def respond(messages: list[dict[str, str]], *, preference_context=None, search_c
             temperature=0.6, max_tokens=1500,
         ).text
     except Exception:
-        raise HTTPException(502, "小迪暂时无法回应，请稍后重试") from None
+        raise HTTPException(502, "灵儿暂时无法回应，请稍后重试") from None
     if not isinstance(answer, str) or not answer.strip() or len(answer) > 16000:
-        raise HTTPException(502, "小迪未返回有效回答，请稍后重试")
+        raise HTTPException(502, "灵儿未返回有效回答，请稍后重试")
     review = TheologicalSafetyService().review(answer, agent_name="jdt", log=False)
     if review.verdict != "pass" or _RESTRICTED.search(answer) or _RELATIONSHIP.search(answer):
         return _envelope("这次生成的回答未通过安全检查。你可以换一种问法，或请可信任的真人一起讨论。", state="OUTPUT_BLOCKED", safety="S2")
