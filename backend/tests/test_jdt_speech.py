@@ -54,6 +54,35 @@ def test_actual_audio_protocol_bytes_and_pinned_voice_not_arbitrary_text(databas
         assert cur.fetchone() == ("CONSUMED", speech.digest(text))
 
 
+def test_receipt_rejects_the_other_slot_and_changed_voice_before_provider(database, monkeypatch):
+    store = store_for(database)
+    text = "每天练习一个小程序。"
+    monkeypatch.setenv("JDT_ELEVENLABS_MALE_VOICE_ID", "recorded_male_1")
+    receipt = speech.issue_receipt(store, ONE, "学习编程", text, gender="male")
+    assert receipt["voiceProfile"]["voiceId"] == "recorded_male_1"
+    requests = []
+
+    def transport(request):
+        requests.append(request)
+        return httpx.Response(200, headers={"content-type": "audio/mpeg"}, content=b"ID3" + b"a" * 128)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(transport)) as client:
+            for gender, configured in (("female", "recorded_male_1"), ("male", "recorded_male_2")):
+                monkeypatch.setenv("JDT_ELEVENLABS_MALE_VOICE_ID", configured)
+                with pytest.raises(HTTPException) as mismatch:
+                    await speech.synthesize_private(store, ONE, token=receipt["token"], text=text,
+                                                    confirmed=True, client=client, gender=gender)
+                assert mismatch.value.status_code == 409
+            assert requests == []
+            monkeypatch.setenv("JDT_ELEVENLABS_MALE_VOICE_ID", "recorded_male_1")
+            assert (await speech.synthesize_private(store, ONE, token=receipt["token"], text=text,
+                                                    confirmed=True, client=client, gender="male")).startswith(b"ID3")
+
+    asyncio.run(run())
+    assert [request.url.path for request in requests] == ["/v1/text-to-speech/recorded_male_1"]
+
+
 def test_cancelled_synthesis_finalizes_receipt_without_allowing_retry(database):
     store = store_for(database)
     text = "每天练习一个小程序。"

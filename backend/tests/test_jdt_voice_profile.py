@@ -41,3 +41,28 @@ def test_custom_id_and_label_are_bound_to_profile_without_false_clone_claim(monk
 def test_invalid_voice_or_model_is_not_ready(monkeypatch,name,value):
     monkeypatch.setenv(name,value)
     assert not speech.voice_ready()
+
+
+@pytest.mark.parametrize("gender,preset", [("male", "AaOhDHYJ1XLZk74lXhdE"), ("female", "QtY3JBOUKEB5xzrRfOKc")])
+def test_voice_slot_uses_its_own_preset_or_configured_voice(gender, preset):
+    env = {"JDT_ELEVENLABS_VOICE_ID": "legacy_custom_voice",
+           "JDT_ELEVENLABS_MALE_VOICE_ID": "  " if gender == "male" else "other_custom_voice",
+           "JDT_ELEVENLABS_FEMALE_VOICE_ID": "  " if gender == "female" else "other_custom_voice"}
+    original_digest = speech.profile_digest(environ=env)
+    profile = speech.voice_profile(environ=env, gender=gender)
+    assert profile["voiceId"] == preset and profile["voiceKind"] == "PROVIDER_PRESET"
+    assert profile["gender"] == gender
+    env[f"JDT_ELEVENLABS_{gender.upper()}_VOICE_ID"] = "selected_custom_voice"
+    profile = speech.voice_profile(environ=env, gender=gender)
+    assert profile["voiceId"] == "selected_custom_voice" and profile["voiceKind"] == "CONFIGURED_VOICE"
+    assert speech.profile_digest(environ=env) == original_digest
+    assert speech.profile_digest(environ=env, gender=gender) != original_digest
+
+
+def test_operator_default_keeps_legacy_until_explicitly_set():
+    env = {"JDT_ELEVENLABS_VOICE_ID": "legacy_custom_voice", "JDT_VOICE_GENDER": "女"}
+    assert speech.voice_profile(environ=env)["gender"] == "female"
+    assert speech.voice_profile(environ=env, gender="male")["gender"] == "male"
+    del env["JDT_VOICE_GENDER"]
+    assert speech.voice_profile(environ=env)["voiceId"] == "legacy_custom_voice"
+    assert "gender" not in speech.voice_profile(environ=env)

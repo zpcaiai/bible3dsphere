@@ -16,6 +16,7 @@ from fastapi import APIRouter, Body, HTTPException, Request
 from core.ratelimit import limiter
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
+from jdt_voice_profiles import PRESET_VOICE_IDS, VoiceGender
 
 router = APIRouter(prefix="/api", tags=["verse"])
 
@@ -102,6 +103,7 @@ class TTSRequest(BaseModel):
     text: str = Field(..., max_length=5000)
     language_code: str = Field(default="cmn-CN")
     voice_name: str = Field(default="zh-CN-XiaoxiaoNeural")
+    voice_gender: VoiceGender | None = None
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
@@ -278,7 +280,7 @@ def get_biblical_example(payload: GuidanceRequest, request: Request) -> dict:
 @router.post("/verse-prayer")
 def generate_verse_prayer(payload: VersePrayerRequest, request: Request) -> dict:
     try:
-        from query_emotion_verses import generate_verse_prayer as _gen  # type: ignore
+        from query_emotion_verses import generate_verse_prayer as _gen
         language = "en" if _wants_english(request) else "zh"
         res = _gen(payload.reference.strip(), payload.text.strip(), language=language)
         if isinstance(res, dict):
@@ -294,7 +296,7 @@ def generate_verse_prayer(payload: VersePrayerRequest, request: Request) -> dict
 @router.post("/meditation-questions")
 async def get_meditation_questions(payload: MeditationQuestionsRequest, request: Request) -> dict:
     try:
-        from query_emotion_verses import generate_meditation_questions as _gen  # type: ignore
+        from query_emotion_verses import generate_meditation_questions as _gen
         language = "en" if _wants_english(request) else "zh"
         result = await asyncio.to_thread(_gen, payload.reference.strip(), payload.text.strip(), language=language)
         return result
@@ -433,6 +435,7 @@ async def synthesize_speech(
     text: str,
     *,
     voice_name: str = "zh-CN-XiaoxiaoNeural",
+    voice_gender: VoiceGender | None = None,
 ) -> bytes:
     """多级 TTS 合成器 —— 返回 mp3 字节，越靠前的引擎越像真人。
 
@@ -452,7 +455,8 @@ async def synthesize_speech(
         try:
             import os
             import httpx
-            voice_id = _state.get("elevenlabs_voice_id") or "XrExE9yKIg1WjnnlVkGX"
+            voice_id = (PRESET_VOICE_IDS[voice_gender] if voice_gender else
+                        _state.get("elevenlabs_voice_id") or "XrExE9yKIg1WjnnlVkGX")
             el_model = _state.get("elevenlabs_model") or "eleven_multilingual_v2"
             # 韵律可用环境变量微调，无需改代码；默认偏温暖、有情感、稳定。
             def _f(name, dflt):
@@ -489,7 +493,7 @@ async def synthesize_speech(
                     logger.debug("[tts] elevenlabs ok voice=%s bytes=%d", voice_id, len(r.content))
                     return r.content
             logger.warning("[tts] elevenlabs returned empty audio, falling back to edge-tts")
-        except Exception as _el_err:  # noqa: BLE001
+        except Exception as _el_err:
             logger.warning("[tts] elevenlabs failed (%s), falling back to edge-tts", _el_err)
 
     # ── 引擎 2：edge-tts（Microsoft Neural，免费，温柔慢读）──────────────────
@@ -502,6 +506,10 @@ async def synthesize_speech(
         "cmn-CN-Neural2-C": "zh-CN-XiaohanNeural",
     }
     edge_voice = _VOICE_MAP.get(voice, voice)
+    if voice_gender == "male":
+        edge_voice = "en-US-GuyNeural" if is_en else "zh-CN-YunxiNeural"
+    elif voice_gender == "female":
+        edge_voice = "en-US-AriaNeural" if is_en else "zh-CN-XiaoxiaoNeural"
     # EN 模式内容：用温暖的英文女声，别把英文喂给中文/无效嗓音。
     if is_en and not str(edge_voice).lower().startswith("en-"):
         edge_voice = "en-US-AriaNeural"
@@ -509,7 +517,7 @@ async def synthesize_speech(
     # 中文用更慢、停顿更分明的语速；英文略慢即可。均可 env 微调。speak_text 已按中文补过逗号。
     edge_rate = os.environ.get("EDGE_TTS_RATE_EN", "-6%") if is_en else os.environ.get("EDGE_TTS_RATE_ZH", "-12%")
     try:
-        import edge_tts  # type: ignore
+        import edge_tts
         import io
         communicate = edge_tts.Communicate(
             speak_text,
@@ -533,22 +541,23 @@ async def synthesize_speech(
         logger.warning("[tts] edge-tts failed (%s), falling back to Google TTS", _edge_err)
 
     # ── 引擎 3：gTTS（Google 翻译 TTS，免费·无需 key，与 edge-tts 不同网络路径）──
-    try:
-        import io
-        from gtts import gTTS  # type: ignore
-        def _gtts_bytes():
-            buf = io.BytesIO()
-            gTTS(text=speak_text, lang=("en" if is_en else "zh-CN")).write_to_fp(buf)
-            return buf.getvalue()
-        audio_bytes = await asyncio.to_thread(_gtts_bytes)
-        if audio_bytes:
-            logger.debug("[tts] gTTS ok lang=%s bytes=%d", "en" if is_en else "zh-CN", len(audio_bytes))
-            return audio_bytes
-        logger.warning("[tts] gTTS returned empty audio, falling back to Google Cloud TTS")
-    except ImportError:
-        logger.info("[tts] gTTS not installed, falling back to Google Cloud TTS")
-    except Exception as _gtts_err:  # noqa: BLE001
-        logger.warning("[tts] gTTS failed (%s), falling back to Google Cloud TTS", _gtts_err)
+    if not voice_gender:
+        try:
+            import io
+            from gtts import gTTS
+            def _gtts_bytes():
+                buf = io.BytesIO()
+                gTTS(text=speak_text, lang=("en" if is_en else "zh-CN")).write_to_fp(buf)
+                return buf.getvalue()
+            audio_bytes = await asyncio.to_thread(_gtts_bytes)
+            if audio_bytes:
+                logger.debug("[tts] gTTS ok lang=%s bytes=%d", "en" if is_en else "zh-CN", len(audio_bytes))
+                return audio_bytes
+            logger.warning("[tts] gTTS returned empty audio, falling back to Google Cloud TTS")
+        except ImportError:
+            logger.info("[tts] gTTS not installed, falling back to Google Cloud TTS")
+        except Exception as _gtts_err:
+            logger.warning("[tts] gTTS failed (%s), falling back to Google Cloud TTS", _gtts_err)
 
     # ── Fallback: Google Cloud TTS ────────────────────────────────────────────
     api_key = _state.get("google_tts_api_key", "")
@@ -570,7 +579,11 @@ async def synthesize_speech(
             "zh-CN-XiaoxiaoNeural": "cmn-CN-Wavenet-A",
             "zh-CN-XiaohanNeural": "cmn-CN-Wavenet-A",
         }
-        if is_en:
+        if voice_gender == "male":
+            google_lang, google_voice = ("en-US", "en-US-Neural2-D") if is_en else ("cmn-CN", "cmn-CN-Wavenet-B")
+        elif voice_gender == "female" and not is_en:
+            google_lang, google_voice = "cmn-CN", "cmn-CN-Wavenet-A"
+        elif is_en:
             google_lang, google_voice = "en-US", "en-US-Neural2-F"
         else:
             google_lang = "cmn-CN"
@@ -581,7 +594,7 @@ async def synthesize_speech(
             "voice": {
                 "languageCode": google_lang,
                 "name": google_voice,
-                "ssmlGender": "FEMALE",
+                "ssmlGender": "MALE" if voice_gender == "male" else "FEMALE",
             },
             "audioConfig": {"audioEncoding": "MP3", "speakingRate": _google_rate},
         }
@@ -606,5 +619,5 @@ async def synthesize_speech(
 @limiter.limit("30/minute")
 async def text_to_speech(payload: TTSRequest = Body(...), request: Request = None) -> Response:
     """TTS endpoint —— 合成逻辑见 synthesize_speech()（ElevenLabs → edge-tts → gTTS → Google Cloud）。"""
-    audio_bytes = await synthesize_speech(payload.text, voice_name=payload.voice_name)
+    audio_bytes = await synthesize_speech(payload.text, voice_name=payload.voice_name, voice_gender=payload.voice_gender)
     return Response(content=audio_bytes, media_type="audio/mpeg")

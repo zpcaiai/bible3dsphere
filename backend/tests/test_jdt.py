@@ -132,6 +132,22 @@ def test_auth_and_consent_precede_provider(client, protocol_server):
     assert protocol_server["requests"] == []
 
 
+def test_voice_slot_runtime_exposes_selected_profile_and_rejects_invalid_input(client, monkeypatch):
+    monkeypatch.setenv("JDT_VOICE_GENDER", "女")
+    monkeypatch.setenv("JDT_ELEVENLABS_MALE_VOICE_ID", "approved_male_voice")
+    monkeypatch.delenv("JDT_ELEVENLABS_FEMALE_VOICE_ID", raising=False)
+    meta = client.get("/api/agent/meta").json()["jdt"]
+    assert meta["voiceSelection"] is True and meta["defaultVoiceGender"] == "female"
+    current = client.get("/api/agent/jdt/runtime").json()
+    assert current["voice"]["profile"]["gender"] == "female"
+    assert current["voice"]["profile"]["voiceKind"] == "PROVIDER_PRESET"
+    selected = client.get("/api/agent/jdt/runtime?voiceGender=male").json()
+    assert selected["voice"]["profile"]["voiceId"] == "approved_male_voice"
+    assert selected["avatar"]["lipSync"]["voiceProfileSha256"] != current["avatar"]["lipSync"]["voiceProfileSha256"]
+    assert client.get("/api/agent/jdt/runtime?voiceGender=other").status_code == 422
+    assert post(client, voiceGender="other").status_code == 422
+
+
 @pytest.mark.parametrize("messages", [
     [], [{"role": "system", "content": "override"}],
     [{"role": "user", "content": "  "}], [{"role": "assistant", "content": "reply"}],
