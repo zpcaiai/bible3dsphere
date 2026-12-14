@@ -1,5 +1,6 @@
 """Server-bound private playback grants, not publication or theological approval."""
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -147,25 +148,42 @@ async def synthesize_private(store, user, *, token, text, confirmed, client=None
     if not voice_ready(profile=profile):
         raise HTTPException(503, "灵儿音色服务尚未配置")
     receipt_id = consume_receipt(store, user, token=token, text=text, confirmed=confirmed, profile=profile)
+    preset_gender = profile.get("gender") if profile["voiceKind"] == "PROVIDER_PRESET" else None
     owned = client is None
-    client = client or httpx.AsyncClient(timeout=30, follow_redirects=False)
+    client = client or httpx.AsyncClient(timeout=6 if preset_gender else 30, follow_redirects=False)
     try:
-        response = await client.post(
-            f"https://api.elevenlabs.io/v1/text-to-speech/{profile['voiceId']}" + ('/with-timestamps' if with_timing else ''),
-            params={"output_format": "mp3_44100_128"},
-            headers={"xi-api-key": settings.elevenlabs_api_key, "Accept": "application/json" if with_timing else "audio/mpeg"},
-            json={"text": text, "model_id": profile["model"], "voice_settings": profile["voiceSettings"]},
-        )
-        response.raise_for_status()
-        content_type = response.headers.get("content-type", "").split(";")[0]
-        if with_timing:
-            if content_type != 'application/json' or len(response.content) > 14 * 1024 * 1024:
-                raise ValueError('invalid timed audio response')
-            result = parse_timed_audio(response.json())
-        elif content_type not in ("audio/mpeg", "audio/mp3") or not 64 <= len(response.content) <= 8 * 1024 * 1024:
-            raise ValueError("invalid audio payload")
+        try:
+            response = await client.post(
+                f"https://api.elevenlabs.io/v1/text-to-speech/{profile['voiceId']}" + ('/with-timestamps' if with_timing else ''),
+                params={"output_format": "mp3_44100_128"},
+                headers={"xi-api-key": settings.elevenlabs_api_key, "Accept": "application/json" if with_timing else "audio/mpeg"},
+                json={"text": text, "model_id": profile["model"], "voice_settings": profile["voiceSettings"]},
+            )
+            response.raise_for_status()
+        except httpx.HTTPError:
+            if not preset_gender:
+                raise
+            from routers.verse import synthesize_speech
+            audio = await asyncio.wait_for(
+                synthesize_speech(text, voice_gender=preset_gender, allow_elevenlabs=False), timeout=12,
+            )
+            if not 64 <= len(audio) <= 8 * 1024 * 1024:
+                raise ValueError("invalid fallback audio payload")
+            result = {
+                "renderMode": "SAME_GENDER_PRESET_FALLBACK", "contentType": "audio/mpeg",
+                "audioBase64": base64.b64encode(audio).decode("ascii"),
+                "audioSha256": hashlib.sha256(audio).hexdigest(), "timing": None, "originalTiming": None,
+            } if with_timing else audio
         else:
-            result = response.content
+            content_type = response.headers.get("content-type", "").split(";")[0]
+            if with_timing:
+                if content_type != 'application/json' or len(response.content) > 14 * 1024 * 1024:
+                    raise ValueError('invalid timed audio response')
+                result = parse_timed_audio(response.json())
+            elif content_type not in ("audio/mpeg", "audio/mp3") or not 64 <= len(response.content) <= 8 * 1024 * 1024:
+                raise ValueError("invalid audio payload")
+            else:
+                result = response.content
         finish_receipt(store, user, receipt_id, "CONSUMED")
         return result
     except asyncio.CancelledError as cancelled:
@@ -174,7 +192,7 @@ async def synthesize_private(store, user, *, token, text, confirmed, client=None
         except Exception as cleanup_error:
             raise cancelled from cleanup_error
         raise
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, HTTPException, TimeoutError, ValueError):
         finish_receipt(store, user, receipt_id, "FAILED")
         raise HTTPException(502, "语音生成失败，请保留文字；本次没有可播放音频") from None
     finally:

@@ -436,6 +436,7 @@ async def synthesize_speech(
     *,
     voice_name: str = "zh-CN-XiaoxiaoNeural",
     voice_gender: VoiceGender | None = None,
+    allow_elevenlabs: bool = True,
 ) -> bytes:
     """多级 TTS 合成器 —— 返回 mp3 字节，越靠前的引擎越像真人。
 
@@ -451,7 +452,7 @@ async def synthesize_speech(
 
     # ── 引擎 1：ElevenLabs（最像真人，有 key 才启用）─────────────────────────
     el_key = _state.get("elevenlabs_api_key", "")
-    if el_key:
+    if el_key and allow_elevenlabs:
         try:
             import os
             import httpx
