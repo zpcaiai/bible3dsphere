@@ -280,7 +280,7 @@ def get_biblical_example(payload: GuidanceRequest, request: Request) -> dict:
 @router.post("/verse-prayer")
 def generate_verse_prayer(payload: VersePrayerRequest, request: Request) -> dict:
     try:
-        from query_emotion_verses import generate_verse_prayer as _gen  # type: ignore
+        from query_emotion_verses import generate_verse_prayer as _gen
         language = "en" if _wants_english(request) else "zh"
         res = _gen(payload.reference.strip(), payload.text.strip(), language=language)
         if isinstance(res, dict):
@@ -296,7 +296,7 @@ def generate_verse_prayer(payload: VersePrayerRequest, request: Request) -> dict
 @router.post("/meditation-questions")
 async def get_meditation_questions(payload: MeditationQuestionsRequest, request: Request) -> dict:
     try:
-        from query_emotion_verses import generate_meditation_questions as _gen  # type: ignore
+        from query_emotion_verses import generate_meditation_questions as _gen
         language = "en" if _wants_english(request) else "zh"
         result = await asyncio.to_thread(_gen, payload.reference.strip(), payload.text.strip(), language=language)
         return result
@@ -493,7 +493,7 @@ async def synthesize_speech(
                     logger.debug("[tts] elevenlabs ok voice=%s bytes=%d", voice_id, len(r.content))
                     return r.content
             logger.warning("[tts] elevenlabs returned empty audio, falling back to edge-tts")
-        except Exception as _el_err:  # noqa: BLE001
+        except Exception as _el_err:
             logger.warning("[tts] elevenlabs failed (%s), falling back to edge-tts", _el_err)
 
     # ── 引擎 2：edge-tts（Microsoft Neural，免费，温柔慢读）──────────────────
@@ -517,7 +517,7 @@ async def synthesize_speech(
     # 中文用更慢、停顿更分明的语速；英文略慢即可。均可 env 微调。speak_text 已按中文补过逗号。
     edge_rate = os.environ.get("EDGE_TTS_RATE_EN", "-6%") if is_en else os.environ.get("EDGE_TTS_RATE_ZH", "-12%")
     try:
-        import edge_tts  # type: ignore
+        import edge_tts
         import io
         communicate = edge_tts.Communicate(
             speak_text,
@@ -544,7 +544,7 @@ async def synthesize_speech(
     if not voice_gender:
         try:
             import io
-            from gtts import gTTS  # type: ignore
+            from gtts import gTTS
             def _gtts_bytes():
                 buf = io.BytesIO()
                 gTTS(text=speak_text, lang=("en" if is_en else "zh-CN")).write_to_fp(buf)
@@ -556,7 +556,7 @@ async def synthesize_speech(
             logger.warning("[tts] gTTS returned empty audio, falling back to Google Cloud TTS")
         except ImportError:
             logger.info("[tts] gTTS not installed, falling back to Google Cloud TTS")
-        except Exception as _gtts_err:  # noqa: BLE001
+        except Exception as _gtts_err:
             logger.warning("[tts] gTTS failed (%s), falling back to Google Cloud TTS", _gtts_err)
 
     # ── Fallback: Google Cloud TTS ────────────────────────────────────────────
