@@ -83,6 +83,50 @@ def test_receipt_rejects_the_other_slot_and_changed_voice_before_provider(databa
     assert [request.url.path for request in requests] == ["/v1/text-to-speech/recorded_male_1"]
 
 
+@pytest.mark.parametrize("gender,custom", [("male", False), ("female", False), ("male", True)])
+def test_only_confirmed_default_slots_can_fall_back_without_timestamps(database, monkeypatch, gender, custom):
+    from routers import verse
+
+    store = store_for(database)
+    text = "每天练习一个小程序。"
+    field = f"JDT_ELEVENLABS_{gender.upper()}_VOICE_ID"
+    monkeypatch.delenv(field, raising=False)
+    if custom:
+        monkeypatch.setenv(field, "approved_custom_voice")
+    grant = speech.issue_receipt(store, ONE, "学习编程", text, gender=gender)
+    fallback_audio = b"ID3" + b"z" * 128
+    fallback_calls = []
+
+    async def fallback(value, **options):
+        fallback_calls.append((value, options))
+        return fallback_audio
+
+    monkeypatch.setattr(verse, "synthesize_speech", fallback)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(403))) as client:
+            return await speech.synthesize_private(store, ONE, token=grant["token"], text=text,
+                                                   confirmed=True, client=client, gender=gender, with_timing=True)
+
+    if custom:
+        with pytest.raises(HTTPException) as rejected:
+            asyncio.run(run())
+        assert rejected.value.status_code == 502
+        assert fallback_calls == []
+    else:
+        import base64
+        import hashlib
+        result = asyncio.run(run())
+        assert base64.b64decode(result["audioBase64"]) == fallback_audio
+        assert result["audioSha256"] == hashlib.sha256(fallback_audio).hexdigest()
+        assert result["renderMode"] == "SAME_GENDER_PRESET_FALLBACK"
+        assert result["timing"] is None and result["originalTiming"] is None
+        assert fallback_calls == [(text, {"voice_gender": gender, "allow_elevenlabs": False})]
+    with store.transaction(ONE) as (cur, *_):
+        cur.execute("SELECT state FROM jdt_playback_receipts WHERE id=%s", (grant["receiptId"],))
+        assert cur.fetchone() == (("FAILED" if custom else "CONSUMED"),)
+
+
 def test_cancelled_synthesis_finalizes_receipt_without_allowing_retry(database):
     store = store_for(database)
     text = "每天练习一个小程序。"
