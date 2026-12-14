@@ -129,3 +129,15 @@ async def test_explicit_environ_isolates_voice_and_metaperson_credentials_withou
     assert minted['accessToken'] == 'isolated-temp-token'
     assert 'isolated-secret' not in json.dumps(minted)
 
+    selected = jdt_speech.voice_profile(environ=isolated_env, gender="male")
+    selected_digest = jdt_speech.profile_digest(profile=selected)
+    asset.update(voiceId=selected["voiceId"], voiceProfileSha256=selected_digest)
+    isolated_env['DIGITAL_HUMAN_ASSET_MANIFEST_JSON'] = json.dumps({'schemaVersion': 'digital-human-assets/v1', 'characters': {'jdt': asset}})
+    assert avatar.runtime_config(environ=isolated_env, gender="male")['configured'] is True
+    assert avatar.runtime_config(environ=isolated_env, gender="female")['state'] == 'VOICE_REVIEW_MISMATCH'
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider)) as client:
+        with pytest.raises(HTTPException) as mismatch:
+            await avatar.mint_token(expected_voice_digest=selected_digest, client=client, environ=isolated_env, gender="female")
+    assert mismatch.value.status_code == 503
+    assert observed_auth == [expected_basic]
+
