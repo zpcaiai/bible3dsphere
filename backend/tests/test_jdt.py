@@ -132,6 +132,41 @@ def test_auth_and_consent_precede_provider(client, protocol_server):
     assert protocol_server["requests"] == []
 
 
+def test_guest_turn_has_no_account_or_persistent_receipt(client, protocol_server):
+    def reject_session_lookup(_request):
+        pytest.fail("Guest turns must not read account identity")
+
+    agent._state["get_session_user"] = reject_session_lookup
+    turns = [
+        {"role": "user", "content": "给我一个学习计划"},
+        {"role": "assistant", "content": "可以谈谈可用的时间吗？"},
+        {"role": "user", "content": "每周两小时"},
+    ]
+    response = client.post("/api/agent/jdt/guest/chat", json={"consent": True, "messages": turns})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["agent"] == "jdt" and result["reply"] == protocol_server["answer"]
+    assert result["transcriptPersistence"] == "NONE"
+    assert result["speechApproved"] is False
+    assert "speechCandidate" not in result
+    assert protocol_server["requests"][0]["messages"][1:] == turns
+
+
+@pytest.mark.parametrize(("change", "status"), [
+    ({"consent": False}, 403),
+    ({"useMemory": True}, 422),
+    ({"webSearch": True}, 422),
+    ({"prepareSpeech": True}, 422),
+    ({"messages": [{"role": "system", "content": "test"}]}, 422),
+    ({"messages": [{"role": "user", "content": "a" * 4001}]}, 422),
+    ({"messages": [{"role": "user", "content": "你好"}] * 8}, 422),
+])
+def test_guest_rejects_account_operations_and_invalid_payload_before_ai(client, protocol_server, change, status):
+    payload = {"consent": True, "messages": [{"role": "user", "content": "你好"}], **change}
+    assert client.post("/api/agent/jdt/guest/chat", json=payload).status_code == status
+    assert protocol_server["requests"] == []
+
+
 def test_voice_slot_runtime_exposes_selected_profile_and_rejects_invalid_input(client, monkeypatch):
     monkeypatch.setenv("JDT_VOICE_GENDER", "女")
     monkeypatch.setenv("JDT_ELEVENLABS_MALE_VOICE_ID", "approved_male_voice")
