@@ -175,6 +175,49 @@ def test_latest_denied_context_does_not_reuse_an_older_confirmation(managed):
     assert_denied(response, 'Stored learner consent requires correction', before, image(database, email))
 
 
+@pytest.mark.parametrize(('transition', 'inactive'), [
+    ('pause', 'paused'), ('archive', 'archived'), ('complete', 'completed'),
+])
+def test_inactive_latest_context_blocks_learner_use_without_fallback(managed, transition, inactive):
+    client, database, email, headers, ids, _, older_context, session_id = managed
+    newest = save(client, headers, context('7_12'))
+    path = BASE+'/records/'+newest+'/transition'
+    reply = client.post(path, headers=headers, json={'transition': transition, 'expected_revision': 1})
+    assert reply.status_code == 200 and reply.json()['record']['status'] == inactive
+    before = image(database, email)
+    records = {row['id']: row for row in before[0]}
+    assert records[older_context]['status'] == 'active' and records[newest]['status'] == inactive
+    start = {'scenario_id': ids['elementary'], 'retention_days': 1,
+             'idempotency_key': records[session_id]['idempotency_key']}
+
+    content = client.get(BASE+'/content?batch_id=10', headers=headers)
+    scenarios = client.get(BASE+'/scenarios', headers=headers)
+    fresh = client.post(BASE+'/scenarios/sessions', headers=headers,
+                        json=dict(start, idempotency_key='inactive-'+uuid.uuid4().hex))
+    retry = client.post(BASE+'/scenarios/sessions', headers=headers, json=start)
+    choice = choose(managed)
+    after = image(database, email)
+    statuses = [response.status_code for response in (content, scenarios, fresh, retry, choice)]
+    hidden = content.json().get('content') == [] and scenarios.json().get('scenarios') == []
+    print('INACTIVE_LEARNER_CONTEXT_POSTIMAGE '+json.dumps({
+        'transition': transition, 'context_state': inactive, 'statuses': statuses,
+        'hidden': hidden, 'unchanged': before == after,
+    }, sort_keys=True), flush=True)
+    assert statuses == [200, 200, 409, 409, 409]
+    assert hidden and content.json()['contextRequired'] is True and scenarios.json()['contextRequired'] is True
+    assert all(response.json()['detail'] == 'Saved learner context is required before scenarios'
+               for response in (fresh, retry, choice))
+    assert before == after
+
+    if transition == 'pause':
+        resumed = client.post(path, headers=headers, json={'transition': 'resume', 'expected_revision': 2})
+        assert resumed.status_code == 200 and resumed.json()['record']['status'] == 'active'
+        current = image(database, email)
+        assert_progress(managed, choose(managed), current, image(database, email), 'observe')
+    else:
+        assert_progress(managed, choose(managed, 'skip'), after, image(database, email), 'skip')
+
+
 def test_explicit_context_correction_restores_existing_managed_session(managed):
     client, database, email, headers, _, _, context_id, _ = managed
     with changed(managed, 'consent_withdrawn'):

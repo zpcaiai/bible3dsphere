@@ -182,7 +182,7 @@ def _connection():
 def _saved_learner_context(cur, tenant_id: str, email: str) -> dict[str, str] | None:
     _lock_learner_context(cur, tenant_id, email, exclusive=False)
     cur.execute(
-        "SELECT COALESCE(payload_json->>'age_band',payload_json->>'ageBand') AS age_band,"
+        "SELECT status,COALESCE(payload_json->>'age_band',payload_json->>'ageBand') AS age_band,"
         "COALESCE(payload_json->>'role','learner') AS role,payload_json->'consent' AS consent "
         "FROM sunday_school_ai_formation_records "
         "WHERE tenant_id=%s AND email=%s AND deleted_at IS NULL "
@@ -191,15 +191,14 @@ def _saved_learner_context(cur, tenant_id: str, email: str) -> dict[str, str] | 
         (tenant_id, email),
     )
     row = cur.fetchone()
-    if not row or not row.get("age_band"):
+    if not row or row["status"] != "active" or not row.get("age_band"):
         return None
     if (
         row["age_band"] not in get_args(LearnerContextV1.model_fields["age_band"].annotation)
         or row["role"] not in get_args(LearnerContextV1.model_fields["role"].annotation)
     ):
         raise HTTPException(status_code=409, detail="Stored learner audience requires correction")
-    projection = dict(row)
-    consent = projection.pop("consent")
+    consent = row["consent"]
     if not isinstance(consent, dict):
         raise HTTPException(status_code=409, detail="Stored learner consent requires correction")
     required_flags = (("data_minimization_accepted", "dataMinimizationAccepted"),)
@@ -209,7 +208,7 @@ def _saved_learner_context(cur, tenant_id: str, email: str) -> dict[str, str] | 
         values = [consent[name] for name in aliases if name in consent]
         if not values or any(value is not True for value in values):
             raise HTTPException(status_code=409, detail="Stored learner consent requires correction")
-    return projection
+    return {"age_band": row["age_band"], "role": row["role"]}
 
 
 def _release(conn) -> None:
