@@ -176,3 +176,47 @@ def test_transactional_binding_audit_rejection_rolls_back_and_recovers(
     assert recovered.status_code == 200, recovered.text
     assert final['sunday_school_ai_formation_audit']['rows'] == before['sunday_school_ai_formation_audit']['rows'] + 1
     assert_bound(svc['operator_db'], slot, review, 'reject')
+
+
+@pytest.mark.parametrize('changed_field', ['payload', 'digest'])
+def test_binding_requires_current_content(qualification_index, actors, isolated_rate_limits, monkeypatch, changed_field):
+    svc = qualification_index
+    _configure_env(monkeypatch, actors)
+    slot, review, cid = prepare(svc, actors, 'reject')
+    database = svc['operator_db']
+    with closing(database()) as conn, conn.cursor() as cur:
+        cur.execute('SELECT content_json,content_sha256 FROM public.sunday_school_ai_formation_content '
+                    'WHERE id=%s AND version=%s', (cid, '2'))
+        original_body, original_digest = cur.fetchone()
+        updated_body = {**original_body, 'summary': 'Changed after review'} if changed_field == 'payload' else original_body
+        updated_digest = _sha({**original_body, 'summary': 'Different digest'}) if changed_field == 'digest' else original_digest
+        assert (updated_body != original_body) == (changed_field == 'payload')
+        assert (updated_digest != original_digest) == (changed_field == 'digest')
+        cur.execute('UPDATE public.sunday_school_ai_formation_content SET content_json=%s,content_sha256=%s '
+                    'WHERE id=%s AND version=%s', (Json(updated_body), updated_digest, cid, '2'))
+        assert cur.rowcount == 1
+        conn.commit()
+    before = snapshot(database)
+    with _bound_runtime_pool(svc):
+        rejected = bind(svc, actors, slot, review)
+    after = snapshot(database)
+    print('BIND_CONTENT_BOUNDARY ' + json.dumps({'field': changed_field, 'http_status': rejected.status_code,
+          'before': before, 'after': after}), flush=True)
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()['detail'] == 'Work-order content integrity requires correction'
+    assert after == before
+
+    with closing(database()) as conn, conn.cursor() as cur:
+        cur.execute('UPDATE public.sunday_school_ai_formation_content SET content_json=%s,content_sha256=%s '
+                    'WHERE id=%s AND version=%s', (Json(original_body), original_digest, cid, '2'))
+        assert cur.rowcount == 1
+        conn.commit()
+    restored = snapshot(database)
+    with _bound_runtime_pool(svc):
+        recovered = bind(svc, actors, slot, review)
+    assert recovered.status_code == 200, recovered.text
+    assert_bound(database, slot, review, 'reject')
+    final = snapshot(database)
+    for table in ('sunday_school_ai_formation_content', 'sunday_school_ai_formation_content_reviews'):
+        assert final[table] == restored[table]
+    assert final['sunday_school_ai_formation_audit']['rows'] == restored['sunday_school_ai_formation_audit']['rows'] + 1

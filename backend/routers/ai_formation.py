@@ -2070,12 +2070,11 @@ def bind_review_work_order(slot_id: str, body: WorkOrderBindReviewRequest, reque
                 raise HTTPException(status_code=409, detail="Assigned reviewer authority has expired")
 
             cur.execute(
-                "SELECT created_by FROM sunday_school_ai_formation_content WHERE id=%s AND version=%s "
-                "FOR SHARE NOWAIT",
+                "SELECT created_by,content_sha256,content_json FROM sunday_school_ai_formation_content "
+                "WHERE id=%s AND version=%s FOR SHARE NOWAIT",
                 (wo["content_id"], wo["content_version"]),
             )
             c_row = cur.fetchone()
-            content_author = c_row["created_by"] if c_row else ""
 
             cur.execute(
                 "SELECT id,content_id,content_version,content_sha256,reviewer_email,reviewer_role,"
@@ -2096,6 +2095,14 @@ def bind_review_work_order(slot_id: str, body: WorkOrderBindReviewRequest, reque
                 or rev["reviewer_email"].strip().casefold() != wo["assigned_reviewer"].strip().casefold()
             ):
                 raise HTTPException(status_code=409, detail="Human review does not match work-order identity/hash/role/assignee")
+
+            if (
+                not c_row
+                or c_row["content_sha256"] != wo["content_sha256"]
+                or sha256_text(canonical_json(c_row["content_json"])) != wo["content_sha256"]
+            ):
+                raise HTTPException(status_code=409, detail="Work-order content integrity requires correction")
+            content_author = c_row["created_by"]
 
             latest_rows = _latest_reviews(cur, wo["content_id"], wo["content_version"], wo["content_sha256"])
             role_latest = next((r for r in latest_rows if r["reviewer_role"] == wo["required_role"]), None)
