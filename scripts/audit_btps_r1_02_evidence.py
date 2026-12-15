@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 
 import audit_btps_execution_receipt as custody
 
@@ -17,6 +18,15 @@ HELD_STDERR = 'integrated-overlap.stderr.log'
 FRESH = 'integrated-fresh-snapshot-rejects-drift.log'
 GATE_BOUNDARY = {'release_gate': 'BLOCK', 'full_r1_02_acceptance': 'NOT_RUN'}
 ROW_SETS = {'asset_draft', 'governance', 'scripture_corpus', 'scripture_fingerprint', 'asset_scripture_binding'}
+ACL_CHECKPOINT = 'LOCAL_PG_READBACK_COLUMN_GRANT_GUARD_IMPLEMENTED'
+ACL_CASES = {
+    'asset_draft': ('UPDATE', 'payload', 'Expected the exact non-privileged readback role'),
+    'sunday_school_ai_formation_content': ('UPDATE', 'review_status', 'Expected a read-only role for public.sunday_school_ai_formation_content'),
+    'sunday_school_ai_formation_content_reviews': ('INSERT', 'decision', 'Expected a read-only role for public.sunday_school_ai_formation_content_reviews'),
+    'scripture_corpus': ('INSERT', 'translation', 'Expected a read-only role for scripture_corpus'),
+    'scripture_fingerprint': ('UPDATE', 'text_sha256', 'Expected a read-only role for scripture_fingerprint'),
+    'asset_scripture_binding': ('INSERT', 'text_sha256', 'Expected a read-only role for asset_scripture_binding'),
+}
 
 
 def require(condition, reason):
@@ -55,6 +65,17 @@ def boundary(value: dict) -> bool:
 def exact_counts(value: dict, expected: dict) -> None:
     require(all(type(value.get(key)) is int and value[key] == count for key, count in expected.items()),
             'READBACK_DENOMINATOR_MISMATCH')
+
+
+def recheck_bound_files(root_fd, native_directory, observed, checkpoint, checkpoint_identity):
+    for name, identity in observed.items():
+        fd = custody._open_artifact(root_fd, name)
+        try:
+            require(custody._identity(os.fstat(fd)) == identity, 'EVIDENCE_CHANGED_AFTER_READ')
+        finally:
+            os.close(fd)
+    require(custody._recheck_evidence_root(native_directory, root_fd) is None
+            and custody._recheck_receipt_input(checkpoint, checkpoint_identity) is None, 'EVIDENCE_CHANGED_AFTER_READ')
 
 
 def snapshot(value: dict) -> list[int]:
@@ -151,14 +172,7 @@ def reconcile(checkpoint: Path, native_directory: Path, expected_sha256: str, ca
                     and matches[0]['log_sha256'] == manifest[str(origin / filename)]['sha256'],
                     'WORKER_OBSERVATION_MISMATCH')
             exact_counts(matches[0], {'exit_code': exit_code, 'expected_exit': exit_code})
-        for name, identity in observed.items():
-            fd = custody._open_artifact(root_fd, name)
-            try:
-                require(custody._identity(os.fstat(fd)) == identity, 'EVIDENCE_CHANGED_AFTER_READ')
-            finally:
-                os.close(fd)
-        require(custody._recheck_evidence_root(native_directory, root_fd) is None
-                and custody._recheck_receipt_input(checkpoint, checkpoint_identity) is None, 'EVIDENCE_CHANGED_AFTER_READ')
+        recheck_bound_files(root_fd, native_directory, observed, checkpoint, checkpoint_identity)
     finally:
         os.close(root_fd)
     return {'status': 'LOCAL_R1_02_EVIDENCE_RECONCILED', 'candidate_commit': candidate_commit,
@@ -168,15 +182,104 @@ def reconcile(checkpoint: Path, native_directory: Path, expected_sha256: str, ca
             'independent_acceptance': 'NOT_RUN', 'certification': 'NOT_CERTIFIED', **GATE_BOUNDARY}
 
 
+def reconcile_column_acl(checkpoint: Path, native_directory: Path, expected_sha256: str, candidate_commit: str) -> dict:
+    require(custody._sha(expected_sha256, 64) and custody._sha(candidate_commit, 40), 'EXACT_CHECKPOINT_AND_COMMIT_REQUIRED')
+    checkpoint, native_directory = checkpoint.absolute(), native_directory.absolute()
+    raw, identity = custody._read_receipt_bytes(checkpoint)
+    require(hashlib.sha256(raw).hexdigest() == expected_sha256, 'CHECKPOINT_SHA256_MISMATCH')
+    report = custody._parse_receipt(raw)
+    require(report['status'] == ACL_CHECKPOINT and report['commit'] == candidate_commit
+            and boundary(report) and report['certification'] == 'NOT_CERTIFIED'
+            and report['fully_qualified_historical_database'] == report['full_r1_09'] == 'NOT_RUN', 'INVALID_CHECKPOINT_SCOPE')
+    exact_counts(report['verification'], {'native_original_and_new_cases': 21, 'native_column_only_green_rejections': 6})
+    catalog = references(report['evidence'])
+    origins = [Path(path) for path in catalog if Path(path).name == 'receipt.json'
+               and re.fullmatch(r'native-green-[0-9a-f]{8}', Path(path).parent.name)]
+    require(len(origins) == 1, 'MISSING_OR_AMBIGUOUS_COLUMN_ACL_RECEIPT')
+    origin = origins[0].parent
+    root_fd = custody._open_absolute_input(native_directory, directory=True)
+    observed = {}
+    try:
+        native = custody._parse_receipt(read_bound(root_fd, 'receipt.json', catalog[str(origins[0])], observed))
+        manifest = references(native['artifacts'])
+
+        def artifact(name):
+            return read_bound(root_fd, name, manifest[str(origin / name)], observed)
+
+        phase = native['phase']
+        require(native['status'] == 'LOCAL_PG_READBACK_COLUMN_GRANT_GUARD_PASS' and native['mode'] == 'green'
+                and native['full_r1_02_acceptance'] == native['full_r1_09'] == 'NOT_RUN'
+                and native['owned_temporary_removed'] is True and phase['cleanup'] == 'CONFIRMED_ABSENT'
+                and phase['cleanupErrors'] == [] and phase['timedOut'] is False and phase['logBudgetExceeded'] is False
+                and type(phase['pid']) is int and phase['pid'] > 0, 'NATIVE_EXECUTION_INCOMPLETE')
+        exact_counts(native, {'tests_ran': 21})
+        exact_counts(phase, {'exitCode': 0})
+
+        worker = custody._parse_receipt(artifact('worker-result.json'))
+        exact_counts(worker, {'postmaster_exit_code': 0})
+        require(worker['status'] == 'LOCAL_PG_ASSET_READBACK_ACCEPTANCE_PASS'
+                and worker['external_database_connection'] == worker['full_r1_02_acceptance'] == 'NOT_RUN'
+                and worker['checkpoint_before_shutdown'] == 'PASS'
+                and type(worker['postmaster_pid']) is int and worker['postmaster_pid'] > 0, 'NATIVE_EXECUTION_INCOMPLETE')
+        expected = {'column-' + name: details for name, details in ACL_CASES.items()}
+        cases = worker['column_grant_cases']
+        case_names = [case['name'] for case in cases]
+        require(len(case_names) == len(expected) and set(case_names) == set(expected), 'INVALID_COLUMN_ACL_CASE_SET')
+        for case in cases:
+            privilege, column, _ = expected[case['name']]
+            require(case == {'name': case['name'], 'permission': privilege, 'column': column,
+                             'table_acl': False, 'column_acl': True, 'revoked': True, 'status': 'BLOCK'}
+                    and case['table_acl'] is False and case['column_acl'] is True and case['revoked'] is True,
+                    'INVALID_COLUMN_ACL_WITNESS')
+
+        def observation(name, exit_code):
+            matches = [row for row in worker['observations'] if row['case'] == name]
+            require(len(matches) == 1, 'WORKER_OBSERVATION_MISMATCH')
+            row = matches[0]
+            exact_counts(row, {'exit_code': exit_code, 'expected_exit': exit_code})
+            require(type(row['child_pid']) is int and row['child_pid'] > 0, 'WORKER_OBSERVATION_MISMATCH')
+            for suffix, field in (('.log', 'log'), ('.stderr.log', 'stderr')):
+                filename = name + suffix
+                path = str(origin / filename)
+                require(row[field] == path and row[field + '_sha256'] == manifest[path]['sha256'],
+                        'WORKER_OBSERVATION_MISMATCH')
+            stdout = custody._parse_receipt(artifact(name + '.log'))
+            artifact(name + '.stderr.log')
+            return stdout
+
+        for name, (_, _, reason) in expected.items():
+            verdict = observation(name, 2)
+            require(boundary(verdict) and verdict['status'] == 'BLOCK' and verdict['reason'] == reason
+                    and verdict['error_type'] == 'SourceAuditError', 'COLUMN_ACL_DID_NOT_BLOCK')
+        control = observation('integrated-healthy', 0)
+        restored = observation('least-privilege-restored', 0)
+        snapshot(control)
+        snapshot(restored)
+        require(control == worker['integrated_readback'] and control['observed_row_sets_sha256']
+                == restored['observed_row_sets_sha256'] == worker['post_revoke_row_sets'], 'ACL_REVOCATION_READBACK_MISMATCH')
+        recheck_bound_files(root_fd, native_directory, observed, checkpoint, identity)
+    finally:
+        os.close(root_fd)
+    return {'status': 'LOCAL_R1_02_COLUMN_ACL_EVIDENCE_RECONCILED', 'candidate_commit': candidate_commit,
+            'checkpoint_sha256': expected_sha256, 'native_files_verified': len(observed),
+            'column_grant_rejections_verified': len(expected), 'post_revoke_row_sets_verified': True,
+            'assurance': 'PINNED_ARTIFACT_CONSISTENCY_ONLY', 'independent_acceptance': 'NOT_RUN',
+            'certification': 'NOT_CERTIFIED', **GATE_BOUNDARY}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', type=Path, required=True)
-    parser.add_argument('--native-directory', type=Path, required=True)
+    native = parser.add_mutually_exclusive_group(required=True)
+    native.add_argument('--native-directory', type=Path)
+    native.add_argument('--column-acl-native-directory', type=Path)
     parser.add_argument('--checkpoint-sha256', required=True)
     parser.add_argument('--candidate-commit', required=True)
     args = parser.parse_args()
     try:
-        result = reconcile(args.checkpoint, args.native_directory, args.checkpoint_sha256, args.candidate_commit)
+        verifier, directory = ((reconcile_column_acl, args.column_acl_native_directory)
+                               if args.column_acl_native_directory is not None else (reconcile, args.native_directory))
+        result = verifier(args.checkpoint, directory, args.checkpoint_sha256, args.candidate_commit)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
         print(json.dumps({'status': 'BLOCK', 'reason': str(error) if isinstance(error, custody.ReceiptError)
                           else 'INVALID_LOCAL_EVIDENCE', **GATE_BOUNDARY}, sort_keys=True))
