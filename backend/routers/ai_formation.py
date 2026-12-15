@@ -818,6 +818,22 @@ def _practice_case_visible_to(source: dict[str, Any], age_bands: list[str], cont
     return "audience" not in source or not audiences.isdisjoint(source["audience"])
 
 
+def _case_publication_allowed(content: dict[str, Any], content_id: str, version: str) -> bool:
+    if content["batch_id"] != "10" or content["content_kind"] not in _PRACTICE_CASE_KINDS:
+        return True
+    payload = content["content_json"]
+    digest = content["content_sha256"]
+    if sha256_text(canonical_json(payload)) != digest:
+        return False
+    try:
+        project_practice_case_contract(
+            payload, content_id=content_id, content_version=version, content_sha256=digest,
+        )
+    except HTTPException:
+        return False
+    return True
+
+
 def _approved_scenarios(cur, context: dict[str, str]) -> list[dict[str, Any]]:
     cur.execute(
         "SELECT id,content_kind,version,content_sha256,content_json,age_bands_json,source_provenance_json "
@@ -1264,7 +1280,8 @@ def review_content(content_id: str, version: str, body: ContentReviewCreate, req
                 raise HTTPException(status_code=409, detail="Content review requires an explicit database transaction")
             _require_current_admin(cur, reviewer["email"])
             cur.execute(
-                "SELECT batch_id,content_sha256,required_reviews_json,created_by,published_at,source_provenance_json FROM sunday_school_ai_formation_content "
+                "SELECT batch_id,content_kind,content_sha256,content_json,required_reviews_json,created_by,"
+                "published_at,source_provenance_json FROM sunday_school_ai_formation_content "
                 "WHERE id=%s AND version=%s FOR UPDATE NOWAIT",
                 (content_id, version),
             )
@@ -1321,6 +1338,11 @@ def review_content(content_id: str, version: str, body: ContentReviewCreate, req
                 if (reviews or ambiguous_roles)
                 else "theology_review"
             )
+            publishable = (
+                status == "approved"
+                and not _qualification_blocked(content_id, content["source_provenance_json"])
+                and _case_publication_allowed(content, content_id, version)
+            )
             cur.execute(
                 "WITH review_clock AS MATERIALIZED (SELECT clock_timestamp() AS changed_at) "
                 "UPDATE sunday_school_ai_formation_content SET review_status=%s,"
@@ -1349,7 +1371,7 @@ def review_content(content_id: str, version: str, body: ContentReviewCreate, req
             "ok": True,
             "reviewId": review_id,
             "reviewStatus": status,
-            "publishable": status == "approved" and not _qualification_blocked(content_id, content["source_provenance_json"]),
+            "publishable": publishable,
         }
     except LockNotAvailable as conflict:
         conn.rollback()
@@ -1410,18 +1432,8 @@ def publish_content(content_id: str, version: str, body: ContentPublicationReque
                 or publisher["email"].strip().casefold() == str(content["created_by"]).strip().casefold()
             ):
                 raise HTTPException(status_code=409, detail="Publisher must be separate from author and reviewers")
-            if content["batch_id"] == "10" and content["content_kind"] in _PRACTICE_CASE_KINDS:
-                try:
-                    project_practice_case_contract(
-                        content["content_json"],
-                        content_id=content_id,
-                        content_version=version,
-                        content_sha256=actual_hash,
-                    )
-                except HTTPException as invalid:
-                    raise HTTPException(
-                        status_code=409, detail="Practice case is not eligible for learner publication",
-                    ) from invalid
+            if not _case_publication_allowed(content, content_id, version):
+                raise HTTPException(status_code=409, detail="Practice case is not eligible for learner publication")
             cur.execute(
                 "UPDATE sunday_school_ai_formation_content SET published_at=NOW(),retired_at=NULL,updated_at=NOW() "
                 "WHERE id=%s AND version=%s RETURNING published_at",

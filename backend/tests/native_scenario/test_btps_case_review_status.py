@@ -129,7 +129,8 @@ def test_ineligible_case_cannot_commit_publication(
                 'note': 'synthetic independent review for publication qualification',
             })
             assert reviewed.status_code == 201, reviewed.text
-        assert reviewed.json()['publishable'] is True
+        review_result = reviewed.json()
+        assert review_result['reviewStatus'] == 'approved'
         _, before, before_audit = snapshot(row_id, version)
         assert before[:4] == ('approved', digest, None, None) and before_audit == 0
 
@@ -144,10 +145,12 @@ def test_ineligible_case_cannot_commit_publication(
             'unchanged': unchanged,
             'published': after[2] is not None,
             'publish_audit_count': after_audit,
+            'publishable_reported': review_result['publishable'],
         }, sort_keys=True), flush=True)
         assert response.status_code == 409, response.text
         assert response.json() == {'detail': 'Practice case is not eligible for learner publication'}
         assert pid > 0 and unchanged
+        assert review_result['publishable'] is False
 
 
 def test_content_respects_case_role_audience(
