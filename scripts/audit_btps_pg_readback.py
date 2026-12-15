@@ -46,22 +46,31 @@ def validate_socket(directory: Path, port: int) -> None:
                    'Ambient PostgreSQL routing or credentials are not allowed')
 
 
+def require_readback_relation(cursor, relation: str, reason: str) -> None:
+    cursor.execute("""
+        SELECT has_table_privilege(current_user, %s, 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER'),
+               has_any_column_privilege(current_user, %s, 'INSERT,UPDATE')
+    """, (relation, relation))
+    table_write, column_write = cursor.fetchone()
+    source.require(table_write is False and column_write is False, reason)
+
+
 def observe_session(connection, user: str) -> dict:
     with connection.cursor() as cursor:
         cursor.execute("""
             SELECT pg_backend_pid(), current_database(), current_setting('server_version_num')::int,
                    current_setting('transaction_read_only'), current_setting('transaction_isolation'),
                    inet_server_addr() IS NULL AND inet_client_addr() IS NULL,
-                   current_setting('listen_addresses'), session_user, current_user, rolsuper, rolbypassrls,
-                   has_table_privilege(current_user, %s, 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')
+                   current_setting('listen_addresses'), session_user, current_user, rolsuper, rolbypassrls
             FROM pg_roles WHERE rolname = current_user
-        """, (ASSET_TABLE,))
-        pid, database, version, readonly, isolation, unix, listen, login, role, admin, bypass, write = cursor.fetchone()
-    source.require(pid > 0 and database == DATABASE and 170000 <= version < 180000
-                   and readonly == 'on' and isolation == 'repeatable read' and unix and listen == '',
-                   'Expected local PostgreSQL 17 repeatable-read read-only session')
-    source.require(login == role == user and not (admin or bypass or write),
-                   'Expected the exact non-privileged readback role')
+        """)
+        pid, database, version, readonly, isolation, unix, listen, login, role, admin, bypass = cursor.fetchone()
+        source.require(pid > 0 and database == DATABASE and 170000 <= version < 180000
+                       and readonly == 'on' and isolation == 'repeatable read' and unix and listen == '',
+                       'Expected local PostgreSQL 17 repeatable-read read-only session')
+        role_error = 'Expected the exact non-privileged readback role'
+        source.require(login == role == user and not (admin or bypass), role_error)
+        require_readback_relation(cursor, ASSET_TABLE, role_error)
     return {'backend_pid': pid, 'database': database, 'server_version_num': version,
             'read_only': True, 'isolation': isolation, 'local_unix_socket': True, 'role': role}
 

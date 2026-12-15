@@ -10,7 +10,7 @@ import tempfile
 import psycopg2
 
 import audit_btps_sources as source
-from audit_btps_pg_readback import open_readers, read_assets, read_rows
+from audit_btps_pg_readback import open_readers, read_assets, read_rows, require_readback_relation
 from audit_btps_review_orders import ROLES, latest_manifest
 
 
@@ -76,10 +76,7 @@ def validate_governance(manifest: dict, rows: list[dict], review_count: int) -> 
 def read_governance(connection, pid: int) -> tuple[list[dict], str, int]:
     with connection.cursor() as cursor:
         for relation in (CONTENT_TABLE, REVIEWS_TABLE):
-            cursor.execute("SELECT has_table_privilege(current_user, %s, 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')",
-                           (relation,))
-            writable, = cursor.fetchone()
-            source.require(not writable, 'Expected a read-only role for ' + relation)
+            require_readback_relation(cursor, relation, 'Expected a read-only role for ' + relation)
         cursor.execute("""
             SELECT count(*) FROM public.sunday_school_ai_formation_content_reviews
             WHERE lower(btrim(content_id)) LIKE 'btps-kae.%'

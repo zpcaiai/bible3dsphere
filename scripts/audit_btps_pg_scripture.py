@@ -10,7 +10,7 @@ import psycopg2
 
 import audit_btps_bindings as scripture
 import audit_btps_sources as source
-from audit_btps_pg_readback import open_readers, read_assets, read_rows
+from audit_btps_pg_readback import open_readers, read_assets, read_rows, require_readback_relation
 
 
 # These identifiers, order keys and denominators are operator code, never CLI inputs.
@@ -36,10 +36,7 @@ def read_scripture(readers, observations) -> tuple[list[list[dict]], dict[str, s
         captures = []
         for connection, session in zip(readers, observations, strict=True):
             with connection.cursor() as cursor:
-                cursor.execute("SELECT has_table_privilege(current_user, %s, 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER')",
-                               (relation,))
-                writable, = cursor.fetchone()
-                source.require(not writable, 'Expected a read-only role for ' + table)
+                require_readback_relation(cursor, relation, 'Expected a read-only role for ' + table)
             captures.append(read_rows(connection, session['backend_pid'], query, count, table))
         rows, first = captures[0]
         source.require(first == captures[1][1], table + ' diverges between PostgreSQL sessions')
