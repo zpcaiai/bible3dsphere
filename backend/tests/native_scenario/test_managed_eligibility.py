@@ -263,6 +263,46 @@ def test_equal_latest_context_timestamps_do_not_grant_learner_authority(managed,
         assert_progress(managed, choose(managed), current, image(database, email), 'observe')
 
 
+@pytest.mark.parametrize(('age_band', 'age_alias'), [
+    pytest.param('7_12', 'adult', id='child-conflict'),
+    pytest.param('adult', '7_12', id='adult-conflict'),
+    pytest.param('7_12', None, id='null-conflict'),
+    pytest.param('7_12', '7_12', id='matching'),
+])
+def test_saved_age_aliases_must_agree_before_granting_learner_authority(managed, age_band, age_alias):
+    client, database, email, headers, ids, _, context_id, session_id = managed
+    stored = dict(context(age_band), ageBand=age_alias)
+    replace(database, email, context_id, stored)
+    before = image(database, email)
+    original_key = next(row['idempotency_key'] for row in before[0] if row['id'] == session_id)
+    start_path = BASE+'/scenarios/sessions'
+    content = client.get(BASE+'/content?batch_id=10', headers=headers)
+    scenarios = client.get(BASE+'/scenarios', headers=headers)
+    fresh = client.post(start_path, headers=headers, json={
+        'scenario_id': ids['adult' if age_band == 'adult' else 'elementary'],
+        'idempotency_key': 'age-alias-'+uuid.uuid4().hex, 'retention_days': 1,
+    })
+    retry = client.post(start_path, headers=headers, json={
+        'scenario_id': ids['elementary'], 'idempotency_key': original_key, 'retention_days': 1,
+    })
+    choice = choose(managed)
+    after = image(database, email)
+    responses = (content, scenarios, fresh, retry, choice)
+    statuses = [response.status_code for response in responses]
+    print('LEARNER_AGE_ALIAS_POSTIMAGE '+json.dumps({
+        'age_band': age_band, 'ageBand': age_alias, 'statuses': statuses, 'unchanged': after == before,
+    }, sort_keys=True), flush=True)
+    if age_alias == age_band:
+        assert statuses == [200, 200, 201, 201, 200]
+        assert content.json()['ageBand'] == age_band and scenarios.json()['scenarios'][0]['id'] == ids['elementary']
+        assert retry.json()['idempotentReplay'] is True and retry.json()['session']['id'] == session_id
+        assert choice.json()['session']['revision'] == 2
+    else:
+        assert statuses == [409, 409, 409, 409, 409]
+        assert all(response.json() == {'detail': 'Stored learner audience requires correction'} for response in responses)
+        assert before == after
+
+
 def test_explicit_context_correction_restores_existing_managed_session(managed):
     client, database, email, headers, _, _, context_id, _ = managed
     with changed(managed, 'consent_withdrawn'):

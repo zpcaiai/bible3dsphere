@@ -183,6 +183,8 @@ def _saved_learner_context(cur, tenant_id: str, email: str) -> dict[str, str] | 
     _lock_learner_context(cur, tenant_id, email, exclusive=False)
     cur.execute(
         "SELECT status,updated_at,COALESCE(payload_json->>'age_band',payload_json->>'ageBand') AS age_band,"
+        "(payload_json ?& ARRAY['age_band','ageBand'] AND "
+        "(payload_json->'age_band') IS DISTINCT FROM (payload_json->'ageBand')) AS age_alias_conflict,"
         "COALESCE(payload_json->>'role','learner') AS role,payload_json->'consent' AS consent "
         "FROM sunday_school_ai_formation_records "
         "WHERE tenant_id=%s AND email=%s AND deleted_at IS NULL "
@@ -199,7 +201,7 @@ def _saved_learner_context(cur, tenant_id: str, email: str) -> dict[str, str] | 
         raise HTTPException(status_code=409, detail="Stored learner context order requires correction")
     if row["status"] != "active" or not row.get("age_band"):
         return None
-    if (
+    if row["age_alias_conflict"] or (
         row["age_band"] not in get_args(LearnerContextV1.model_fields["age_band"].annotation)
         or row["role"] not in get_args(LearnerContextV1.model_fields["role"].annotation)
     ):
