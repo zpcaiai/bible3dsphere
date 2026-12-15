@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -66,27 +66,33 @@ def observe_session(connection, user: str) -> dict:
             'read_only': True, 'isolation': isolation, 'local_unix_socket': True, 'role': role}
 
 
-def read_assets(connection, pid: int) -> tuple[list[dict], str]:
+def read_rows(connection, pid: int, query: str, expected_count: int, label: str) -> tuple[list[dict], str]:
     rows = []
     total_bytes = 0
-    with connection.cursor(name='btps_readback_assets') as cursor:
+    with connection.cursor(name='btps_readback_rows') as cursor:
         cursor.itersize = 16
-        cursor.execute(ASSET_ROWS)
+        cursor.execute(query)
         for text, in cursor:
             total_bytes += len(text.encode('utf-8'))
-            source.require(total_bytes <= source.MAX_BYTES and len(rows) < VERSIONS,
-                           'Asset readback size or denominator exceeded')
+            source.require(total_bytes <= source.MAX_BYTES and len(rows) < expected_count,
+                           label + ' readback size or denominator exceeded')
             row = source.parse_json(text)
-            source.require(row['readback_pid'] == pid and isinstance(row['payload'], dict),
-                           'Asset row has incorrect reader identity or invalid payload')
+            source.require(row['readback_pid'] == pid, label + ' row has incorrect reader identity')
             rows.append(row)
-    source.require(len(rows) == VERSIONS, 'Incomplete asset-version readback')
+    source.require(len(rows) == expected_count, 'Incomplete ' + label + ' readback')
     canonical = json.dumps([{k: v for k, v in row.items() if k != 'readback_pid'} for row in rows],
                            ensure_ascii=False, sort_keys=True, separators=(',', ':'), allow_nan=False)
     return rows, source.digest(canonical.encode('utf-8'))
 
 
-def audit(directory: Path, port: int, user: str, archive: Path, recovered: Path, reference_manifest: Path) -> dict:
+def read_assets(connection, pid: int) -> tuple[list[dict], str]:
+    rows, digest = read_rows(connection, pid, ASSET_ROWS, VERSIONS, 'asset-version')
+    source.require(all(isinstance(row['payload'], dict) for row in rows), 'Invalid asset payload')
+    return rows, digest
+
+
+@contextmanager
+def open_readers(directory: Path, port: int, user: str):
     validate_socket(directory, port)
     parameters = {'host': str(directory), 'hostaddr': '', 'port': port, 'dbname': DATABASE, 'user': user,
                   'requirepeer': pwd.getpwuid(os.geteuid()).pw_name, 'passfile': '/dev/null',
@@ -104,17 +110,21 @@ def audit(directory: Path, port: int, user: str, archive: Path, recovered: Path,
         reader_two = observe_session(second, user)
         source.require(reader_one['backend_pid'] != reader_two['backend_pid'],
                        'Two distinct PostgreSQL backends are required')
-        rows, first_digest = read_assets(first, reader_one['backend_pid'])
-        _, second_digest = read_assets(second, reader_two['backend_pid'])
-        source.require(first_digest == second_digest, 'Asset readback diverges between sessions')
+        yield (first, second), [reader_one, reader_two]
 
+
+def audit(directory: Path, port: int, user: str, archive: Path, recovered: Path, reference_manifest: Path) -> dict:
+    with open_readers(directory, port, user) as (readers, observations):
+        rows, first_digest = read_assets(readers[0], observations[0]['backend_pid'])
+        _, second_digest = read_assets(readers[1], observations[1]['backend_pid'])
+        source.require(first_digest == second_digest, 'Asset readback diverges between sessions')
     with tempfile.TemporaryDirectory(prefix='btps-pg-readback-') as scratch:
         export = Path(scratch) / 'asset-versions.json'
         export.write_text(json.dumps({'rows': rows, 'totalRowCount': VERSIONS, 'truncated': False},
                                      ensure_ascii=False, separators=(',', ':'), allow_nan=False), encoding='utf-8')
         checks = source.audit(archive, recovered, reference_manifest, export)
     source.require(checks['database_payload_provenance_matched'] == VERSIONS, 'Incomplete source provenance')
-    return {'status': 'LOCAL_PG17_ASSET_READBACK_PASS', 'observations': [reader_one, reader_two],
+    return {'status': 'LOCAL_PG17_ASSET_READBACK_PASS', 'observations': observations,
             'shared_repeatable_read_snapshot': True, 'reader_row_counts': [len(rows), len(rows)],
             'asset_set_sha256': first_digest, 'versions_verified': checks['database_payloads_recomputed'],
             'logical_assets': checks['logical_assets'], 'source_provenance_matches': VERSIONS,
