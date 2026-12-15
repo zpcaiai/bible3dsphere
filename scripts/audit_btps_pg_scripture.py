@@ -48,28 +48,35 @@ def read_scripture(readers, observations) -> tuple[list[list[dict]], dict[str, s
     return groups, digests
 
 
+def validate_scripture(context, groups, fingerprint_source: Path) -> dict:
+    corpora, fingerprints, bindings = groups
+    scripture.validate_corpora(context, corpora)
+    by_reference, fingerprint_digests = scripture.validate_fingerprints(context, fingerprints)
+    binding_digest = scripture.validate_bindings(context, bindings, by_reference)
+    return {
+        'corpora_verified': len(corpora), 'fingerprints_verified': len(fingerprints),
+        'bindings_verified': len(bindings), 'asset_versions_bound': len(context['manifest']),
+        'binding_set_sha256': binding_digest, 'fingerprint_set_sha256': fingerprint_digests,
+        **scripture.recompute_text_hashes(context, by_reference, fingerprint_source),
+    }
+
+
 def audit(directory: Path, port: int, user: str, archive: Path, corpus_root: Path, fingerprint_source: Path) -> dict:
     with open_readers(directory, port, user) as (readers, observations):
         assets, asset_digest = read_assets(readers[0], observations[0]['backend_pid'])
         _, second_digest = read_assets(readers[1], observations[1]['backend_pid'])
         source.require(asset_digest == second_digest, 'Asset readback diverges between sessions')
-        (corpora, fingerprints, bindings), observed_digests = read_scripture(readers, observations)
+        groups, observed_digests = read_scripture(readers, observations)
 
     with tempfile.TemporaryDirectory(prefix='btps-pg-scripture-') as scratch:
         payloads = Path(scratch) / 'asset-versions.json'
         payloads.write_text(json.dumps({'rows': assets, 'totalRowCount': len(assets), 'truncated': False},
                                        ensure_ascii=False, separators=(',', ':'), allow_nan=False), encoding='utf-8')
         context = scripture.build_context(archive, payloads, corpus_root)
-    scripture.validate_corpora(context, corpora)
-    by_reference, fingerprint_digests = scripture.validate_fingerprints(context, fingerprints)
-    binding_digest = scripture.validate_bindings(context, bindings, by_reference)
-    recomputation = scripture.recompute_text_hashes(context, by_reference, fingerprint_source)
     return {'status': 'LOCAL_PG17_SCRIPTURE_READBACK_PASS', 'observations': observations,
             'shared_repeatable_read_snapshot': True, 'asset_set_sha256': asset_digest,
-            'corpora_verified': len(corpora), 'fingerprints_verified': len(fingerprints),
-            'bindings_verified': len(bindings), 'asset_versions_bound': len(context['manifest']),
-            'binding_set_sha256': binding_digest, 'fingerprint_set_sha256': fingerprint_digests,
-            'observed_row_sets_sha256': observed_digests, **recomputation,
+            'observed_row_sets_sha256': observed_digests,
+            **validate_scripture(context, groups, fingerprint_source),
             'full_r1_02_acceptance': 'NOT_RUN', 'release_gate': 'BLOCK', 'certification': 'NOT_CERTIFIED'}
 
 
