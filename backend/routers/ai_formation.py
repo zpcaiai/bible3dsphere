@@ -1358,6 +1358,8 @@ def review_content(content_id: str, version: str, body: ContentReviewCreate, req
                 raise HTTPException(status_code=404, detail="Content version not found")
             if content["content_sha256"] != body.content_sha256:
                 raise HTTPException(status_code=409, detail="Content hash changed; review is stale")
+            if sha256_text(canonical_json(content["content_json"])) != body.content_sha256:
+                raise HTTPException(status_code=409, detail="Stored content payload integrity requires correction")
             stored_roles = _validated_required_roles(content["required_reviews_json"])
             if reviewer["email"].strip().casefold() == str(content["created_by"]).strip().casefold():
                 raise HTTPException(status_code=409, detail="Author cannot review the same content version")

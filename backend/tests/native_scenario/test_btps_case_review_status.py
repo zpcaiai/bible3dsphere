@@ -13,6 +13,72 @@ from test_btps_case_runtime_adapter import (
 )
 
 
+@pytest.mark.parametrize(('decision', 'kind'), [
+    ('approve', 'practice-case'), ('request_changes', 'cases'), ('reject', 'support'),
+])
+def test_review_requires_hash_of_locked_payload(
+    case_runtime_service, actors, isolated_rate_limits, monkeypatch, decision, kind,
+):
+    client, database, _, _ = case_runtime_service
+    team, (publisher, _), _ = actors
+    _configure_env(monkeypatch, team, publisher)
+    role = 'theology_reviewer'
+    _, headers = team[role]
+    case_id = 'SYN-REVIEW-HASH-' + uuid.uuid4().hex[:10].upper()
+    payload = _synthetic_approved_case(case_id)
+    replacement = dict(payload, title='A different synthetic payload under the same stored digest')
+    content_id = 'curriculum.batch10.review-hash.' + case_id.lower()
+    assert _digest(payload) != _digest(replacement)
+
+    with _inserted_case_row(database, content_id=content_id, version='1', content_kind=kind,
+                            payload=payload, review_status='approved', published=True) as (_, version, digest):
+        def replace_payload(data):
+            with closing(database()) as conn, conn.cursor() as cur:
+                cur.execute('UPDATE sunday_school_ai_formation_content SET content_json=%s '
+                            'WHERE id=%s AND version=%s AND content_sha256=%s',
+                            (Json(data), content_id, version, digest))
+                assert cur.rowcount == 1
+                conn.commit()
+
+        def snapshot():
+            with closing(database()) as conn, conn.cursor() as cur:
+                cur.execute('SELECT pg_backend_pid(),row_to_json(c) FROM sunday_school_ai_formation_content c '
+                            'WHERE id=%s AND version=%s', (content_id, version))
+                pid, current = cur.fetchone()
+                cur.execute('SELECT row_to_json(r) FROM sunday_school_ai_formation_content_reviews r '
+                            'WHERE content_id=%s AND content_version=%s ORDER BY id', (content_id, version))
+                reviews = [row[0] for row in cur.fetchall()]
+                cur.execute('SELECT row_to_json(a) FROM sunday_school_ai_formation_audit a '
+                            'WHERE resource_id=%s ORDER BY id', (f'{content_id}@{version}',))
+                return pid, (current, reviews, [row[0] for row in cur.fetchall()])
+
+        replace_payload(replacement)
+        _, before = snapshot()
+        assert before[0]['published_at'] and before[0]['content_sha256'] == digest and before[0]['content_json'] == replacement
+        body = {'reviewer_role': role, 'decision': decision, 'content_sha256': digest,
+                'reason_codes': REQUIRED_REVIEW_ATTESTATIONS[role] if decision == 'approve' else ['SOURCE_MISMATCH']}
+        path = f'{BASE}/content/{content_id}/versions/{version}/reviews'
+        rejected = client.post(path, headers=headers, json=body)
+        pid, after = snapshot()
+        print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+            'label': 'review_payload_integrity_' + decision, 'backend_pid': pid, 'sha256': _digest(after),
+            'status': rejected.status_code, 'unchanged': after == before, 'reviews': len(after[1]),
+            'review_events': after[0]['review_event_seq_counter'] - before[0]['review_event_seq_counter'],
+            'audits': len(after[2]),
+        }, sort_keys=True), flush=True)
+        assert rejected.status_code == 409
+        assert rejected.json() == {'detail': 'Stored content payload integrity requires correction'}
+        assert pid > 0 and after == before
+
+        replace_payload(payload)
+        accepted = client.post(path, headers=headers, json=body)
+        assert accepted.status_code == 201, accepted.text
+        _, final = snapshot()
+        assert final[0]['review_event_seq_counter'] == before[0]['review_event_seq_counter'] + 1
+        assert len(final[1]) == 1 and final[1][0]['content_sha256'] == digest and final[1][0]['decision'] == decision
+        assert {row['action'] for row in final[2]} == {'content.reviewed', 'content.auto_retired'}
+
+
 @pytest.mark.parametrize('defect', ['missing', 'unrecognized', 'non_string'])
 def test_learner_routes_require_explicit_case_approval(
     case_runtime_service, actors, isolated_rate_limits, monkeypatch, defect
