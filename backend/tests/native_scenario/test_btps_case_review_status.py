@@ -244,6 +244,117 @@ def _bound_session_image(database, session_id):
         return pid, (record, cur.fetchone()[0])
 
 
+@pytest.mark.parametrize('event', ['retirement', 'adverse_review', 'publish_retry', 'publication_lock'])
+def test_case_session_tracks_the_current_publication_interval(
+    case_runtime_service, actors, isolated_rate_limits, monkeypatch, event,
+):
+    client, database, _, _ = case_runtime_service
+    team, (publisher, publisher_headers), learners = actors
+    _configure_env(monkeypatch, team, publisher)
+    _, headers, _ = learners['adult_learner']
+    case_id = 'SYN-INTERVAL-' + uuid.uuid4().hex[:10].upper()
+    scenario_id = case_id.lower()
+    content_id = 'curriculum.batch10.case.' + scenario_id
+    payload = _synthetic_approved_case(case_id)
+    session_ids = []
+
+    with _inserted_case_row(database, content_id=content_id, version='1', payload=payload) as (_, version, digest):
+        path = f'{BASE}/content/{content_id}/versions/{version}'
+        def review(role, decision):
+            return client.post(f'{path}/reviews', headers=team[role][1], json={
+                'reviewer_role': role, 'decision': decision, 'content_sha256': digest,
+                'reason_codes': REQUIRED_REVIEW_ATTESTATIONS[role] if decision == 'approve' else ['BOUNDARY_REVIEW'],
+            })
+
+        def publish():
+            answer = client.post(f'{path}/publish', headers=publisher_headers, json={
+                'content_sha256': digest, 'reason_code': 'PRACTICE_CASE_INTERVAL_CHECK',
+            })
+            assert answer.status_code == 200, answer.text
+            return answer.json()['publishedAt']
+
+        start_path = f'{BASE}/scenarios/sessions'
+        opening = {'scenario_id': scenario_id, 'idempotency_key': 'interval-' + uuid.uuid4().hex}
+        for role in required_reviews('10'):
+            assert review(role, 'approve').status_code == 201
+        first_publication = publish()
+        start = client.post(start_path, headers=headers, json=opening)
+        assert start.status_code == 201, start.text
+        sid = start.json()['session']['id']
+        session_ids.append(sid)
+        choices = f'{start_path}/{sid}/choices'
+        try:
+            if event == 'publication_lock':
+                _, before = _bound_session_image(database, sid)
+                with closing(database()) as blocker, blocker.cursor() as cur:
+                    cur.execute('SELECT pg_backend_pid() FROM sunday_school_ai_formation_content '
+                                'WHERE id=%s AND version=%s FOR UPDATE', (content_id, version))
+                    lock_pid = cur.fetchone()[0]
+                    retry = client.post(start_path, headers=headers, json=opening)
+                    choice = client.post(choices, headers=headers, json={'choice': 'observe', 'expected_revision': 1})
+                    blocker.rollback()
+                pid, after = _bound_session_image(database, sid)
+                print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+                    'label': 'case_publication_interval_' + event, 'backend_pid': pid, 'lock_pid': lock_pid,
+                    'sha256': _digest(after), 'unchanged': after == before,
+                    'retry': retry.status_code, 'choice': choice.status_code,
+                }, sort_keys=True), flush=True)
+                assert retry.status_code == choice.status_code == 409
+                assert pid > 0 and lock_pid > 0 and lock_pid != pid and after == before
+                continue_response = client.post(choices, headers=headers, json={'choice': 'observe', 'expected_revision': 1})
+                assert continue_response.status_code == 200
+                return
+            if event == 'retirement':
+                retired = client.post(f'{path}/retire', headers=publisher_headers)
+                assert retired.status_code == 200, retired.text
+            elif event == 'adverse_review':
+                adverse = review('theology_reviewer', 'request_changes')
+                assert adverse.status_code == 201 and adverse.json()['publishable'] is False
+            if event != 'publish_retry':
+                assert client.get(f'{BASE}/scenarios', headers=headers).json()['scenarios'] == []
+            if event == 'adverse_review':
+                approved = review('theology_reviewer', 'approve')
+                assert approved.status_code == 201 and approved.json()['publishable'] is True
+
+            current_publication = publish()
+            _, before = _bound_session_image(database, sid)
+            retry = client.post(start_path, headers=headers, json=opening)
+            choice = client.post(choices, headers=headers, json={'choice': 'observe', 'expected_revision': 1})
+            pid, after = _bound_session_image(database, sid)
+            print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+                'label': 'case_publication_interval_' + event, 'backend_pid': pid, 'sha256': _digest(after),
+                'same_interval': first_publication == current_publication, 'unchanged': after == before,
+                'retry': retry.status_code, 'choice': choice.status_code,
+            }, sort_keys=True), flush=True)
+            assert pid > 0
+            if event == 'publish_retry':
+                assert current_publication == first_publication
+                assert retry.status_code == 201 and retry.json()['session']['id'] == sid
+                assert choice.status_code == 200 and choice.json()['session']['revision'] == 2
+            else:
+                assert current_publication != first_publication
+                assert retry.status_code == choice.status_code == 409
+                assert retry.json() == choice.json() == {'detail': UNAVAILABLE}
+                assert after == before
+                safe_exit = client.post(choices, headers=headers, json={'choice': 'skip', 'expected_revision': 1})
+                assert safe_exit.status_code == 200
+                fresh = client.post(start_path, headers=headers, json=dict(opening, idempotency_key='new-' + uuid.uuid4().hex))
+                assert fresh.status_code == 201 and fresh.json()['idempotentReplay'] is False
+                fresh_id = fresh.json()['session']['id']
+                session_ids.append(fresh_id)
+                assert fresh_id != sid
+                progressed = client.post(f'{start_path}/{fresh_id}/choices', headers=headers,
+                                         json={'choice': 'observe', 'expected_revision': 1})
+                assert progressed.status_code == 200
+        finally:
+            with closing(database()) as conn, conn.cursor() as cur:
+                cur.execute('DELETE FROM sunday_school_ai_formation_audit WHERE resource_id=ANY(%s)',
+                            (session_ids,))
+                cur.execute('DELETE FROM sunday_school_ai_formation_records WHERE id=ANY(%s::uuid[])',
+                            (session_ids,))
+                conn.commit()
+
+
 @pytest.mark.parametrize('disposition', ['HIGH_RISK_HOLD', 'UNRECOGNIZED'])
 def test_unsafe_case_disposition_blocks_learner_routes(practice_session, disposition):
     client, database, headers, content_id, _, payload, body, session = practice_session

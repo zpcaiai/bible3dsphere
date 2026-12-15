@@ -905,6 +905,34 @@ def _practice_case_source(scenario: dict[str, Any]) -> dict[str, str] | None:
     return {"content_id": scenario["contentId"], "content_sha256": scenario["contentSha256"]}
 
 
+def _lock_practice_case_publication(cur, scenario: dict[str, Any]) -> datetime | None:
+    if "caseContract" not in scenario:
+        return None
+    try:
+        cur.execute(
+            "SELECT published_at,content_json FROM sunday_school_ai_formation_content "
+            "WHERE id=%s AND version=%s AND content_sha256=%s AND batch_id='10' "
+            "AND content_kind IN ('cases','practice-case') AND review_status='approved' "
+            "AND published_at IS NOT NULL AND retired_at IS NULL FOR SHARE NOWAIT",
+            (scenario["contentId"], scenario["contentVersion"], scenario["contentSha256"]),
+        )
+    except LockNotAvailable as conflict:
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE) from conflict
+    latest = cur.fetchone()
+    if not latest or sha256_text(canonical_json(latest["content_json"])) != scenario["contentSha256"]:
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+    return latest["published_at"]
+
+
+def _scenario_start_replay(
+    existing: dict[str, Any] | None, *, payload_hash: str, published_at: datetime | None,
+) -> dict[str, Any] | None:
+    replay = _idempotent_replay(existing, payload_hash=payload_hash, record_type="scenario_session")
+    if replay and published_at is not None and replay["created_at"] < published_at:
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+    return replay
+
+
 @router.get("/scenarios")
 def list_scenarios(request: Request) -> dict[str, Any]:
     _require_enabled()
@@ -940,6 +968,7 @@ def start_scenario_session(body: ScenarioStartRequest, request: Request) -> dict
             scenario = next((item for item in _approved_scenarios(cur, context) if item["id"] == body.scenario_id), None)
             if not scenario:
                 raise HTTPException(status_code=404, detail="Approved age-appropriate scenario not found")
+            published_at = _lock_practice_case_publication(cur, scenario)
             opening: dict[str, Any] = {
                 "scenario_id": scenario["id"],
                 "scenario_version": scenario["contentVersion"],
@@ -960,15 +989,17 @@ def start_scenario_session(body: ScenarioStartRequest, request: Request) -> dict
             )
             lookup_params = (tenant_id, email, body.idempotency_key)
             cur.execute(lookup_sql, lookup_params)
-            replay = _idempotent_replay(cur.fetchone(), payload_hash=payload_hash, record_type="scenario_session")
+            replay = _scenario_start_replay(cur.fetchone(), payload_hash=payload_hash, published_at=published_at)
             if replay:
                 conn.commit()
                 return {"ok": True, "session": replay, "scenario": scenario, "choices": _SCENARIO_CHOICES, "idempotentReplay": True}
             session_id = str(uuid.uuid4())
             cur.execute(
                 "INSERT INTO sunday_school_ai_formation_records"
-                "(id,tenant_id,email,batch_id,record_type,schema_version,payload_json,payload_hash,status,revision,idempotency_key,retention_until) "
-                "VALUES(%s,%s,%s,'10','scenario_session','1.0.0',%s,%s,'active',1,%s,NOW()+(%s * INTERVAL '1 day')) "
+                "(id,tenant_id,email,batch_id,record_type,schema_version,payload_json,payload_hash,status,revision,"
+                "idempotency_key,retention_until,created_at,updated_at) "
+                "VALUES(%s,%s,%s,'10','scenario_session','1.0.0',%s,%s,'active',1,%s,NOW()+(%s * INTERVAL '1 day'),"
+                "statement_timestamp(),statement_timestamp()) "
                 "ON CONFLICT (tenant_id,email,idempotency_key) DO NOTHING "
                 "RETURNING id,payload_json,status,revision,created_at,retention_until",
                 (session_id, tenant_id, email, Json(payload), payload_hash, body.idempotency_key, body.retention_days),
@@ -976,7 +1007,7 @@ def start_scenario_session(body: ScenarioStartRequest, request: Request) -> dict
             inserted = cur.fetchone()
             if inserted is None:
                 cur.execute(lookup_sql, lookup_params)
-                replay = _idempotent_replay(cur.fetchone(), payload_hash=payload_hash, record_type="scenario_session")
+                replay = _scenario_start_replay(cur.fetchone(), payload_hash=payload_hash, published_at=published_at)
                 if replay is None:
                     raise HTTPException(status_code=409, detail="Idempotency key is unavailable")
                 conn.commit()
@@ -1006,7 +1037,7 @@ def choose_scenario_path(session_id: uuid.UUID, body: ScenarioChoiceRequest, req
             _owner(cur, email)
             _lock_learner_context(cur, tenant_id, email, exclusive=False)
             cur.execute(
-                "SELECT payload_json,status,revision,batch_id FROM sunday_school_ai_formation_records "
+                "SELECT payload_json,status,revision,batch_id,created_at FROM sunday_school_ai_formation_records "
                 "WHERE id=%s AND tenant_id=%s AND email=%s AND record_type='scenario_session' "
                 "AND deleted_at IS NULL FOR UPDATE",
                 (str(session_id), tenant_id, email),
@@ -1045,16 +1076,19 @@ def choose_scenario_path(session_id: uuid.UUID, body: ScenarioChoiceRequest, req
                     raise HTTPException(status_code=409, detail="Saved learner context is required before scenarios")
                 source = normalized.get("practice_case_source")
                 try:
-                    eligible = any(
-                        item["id"] == normalized["scenario_id"]
+                    eligible = next((
+                        item for item in _approved_scenarios(cur, context)
+                        if item["id"] == normalized["scenario_id"]
                         and item["contentVersion"] == normalized["scenario_version"]
                         and _practice_case_source(item) == source
-                        for item in _approved_scenarios(cur, context)
-                    )
+                    ), None)
                 except (AttributeError, KeyError, TypeError, ValueError) as invalid_source:
-                    raise HTTPException(status_code=409, detail="Scenario is no longer available for this learner") from invalid_source
-                if not eligible:
-                    raise HTTPException(status_code=409, detail="Scenario is no longer available for this learner")
+                    raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE) from invalid_source
+                if eligible is None:
+                    raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+                published_at = _lock_practice_case_publication(cur, eligible)
+                if published_at is not None and current["created_at"] < published_at:
+                    raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
             canonical = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             cur.execute(
                 "UPDATE sunday_school_ai_formation_records SET payload_json=%s,payload_hash=%s,status=%s,"
@@ -1461,10 +1495,13 @@ def publish_content(content_id: str, version: str, body: ContentPublicationReque
                 raise HTTPException(status_code=409, detail="Publisher must be separate from author and reviewers")
             if not _case_publication_allowed(content, content_id, version):
                 raise HTTPException(status_code=409, detail="Practice case is not eligible for learner publication")
+            practice_case = content["batch_id"] == "10" and content["content_kind"] in _PRACTICE_CASE_KINDS
             cur.execute(
-                "UPDATE sunday_school_ai_formation_content SET published_at=NOW(),retired_at=NULL,updated_at=NOW() "
+                "UPDATE sunday_school_ai_formation_content SET published_at=CASE WHEN %s THEN "
+                "COALESCE(CASE WHEN retired_at IS NULL THEN published_at END,clock_timestamp()) ELSE NOW() END,"
+                "retired_at=NULL,updated_at=NOW() "
                 "WHERE id=%s AND version=%s RETURNING published_at",
-                (content_id, version),
+                (practice_case, content_id, version),
             )
             published_at = cur.fetchone()["published_at"]
             _write_audit(
