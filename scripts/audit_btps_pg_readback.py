@@ -61,15 +61,16 @@ def observe_session(connection, user: str) -> dict:
             SELECT pg_backend_pid(), current_database(), current_setting('server_version_num')::int,
                    current_setting('transaction_read_only'), current_setting('transaction_isolation'),
                    inet_server_addr() IS NULL AND inet_client_addr() IS NULL,
-                   current_setting('listen_addresses'), session_user, current_user, rolsuper, rolbypassrls
+                   current_setting('listen_addresses'), session_user, current_user,
+                   rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolreplication
             FROM pg_roles WHERE rolname = current_user
         """)
-        pid, database, version, readonly, isolation, unix, listen, login, role, admin, bypass = cursor.fetchone()
+        pid, database, version, readonly, isolation, unix, listen, login, role, privileged = cursor.fetchone()
         source.require(pid > 0 and database == DATABASE and 170000 <= version < 180000
                        and readonly == 'on' and isolation == 'repeatable read' and unix and listen == '',
                        'Expected local PostgreSQL 17 repeatable-read read-only session')
         role_error = 'Expected the exact non-privileged readback role'
-        source.require(login == role == user and not (admin or bypass), role_error)
+        source.require(login == role == user and privileged is False, role_error)
         require_readback_relation(cursor, ASSET_TABLE, role_error)
     return {'backend_pid': pid, 'database': database, 'server_version_num': version,
             'read_only': True, 'isolation': isolation, 'local_unix_socket': True, 'role': role}
