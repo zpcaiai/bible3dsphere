@@ -229,3 +229,60 @@ def test_deleted_invalid_context_does_not_shadow_active_context(prepared):
     assert response.status_code == 200
     replace(database, email, deleted, context(SENTINEL), newest=True)
     exercise_valid(prepared, 'adult')
+
+
+@pytest.mark.parametrize('changed_field', ['payload', 'digest'])
+def test_legacy_seed_digest_protects_catalog_start_and_choice(prepared, changed_field):
+    client, database, email, headers, ids, content_id = prepared
+    save(client, headers, context())
+    start_path = BASE+'/scenarios/sessions'
+    start_body = {'scenario_id': ids['adult'], 'idempotency_key': 'seed-start-'+uuid.uuid4().hex, 'retention_days': 1}
+    opened = client.post(start_path, headers=headers, json=start_body)
+    assert opened.status_code == 201, opened.text
+    choice_path = start_path+'/'+opened.json()['session']['id']+'/choices'
+    fresh_body = dict(start_body, idempotency_key='seed-corruption-'+uuid.uuid4().hex)
+
+    def replace_seed(payload, digest):
+        with closing(database()) as conn, conn.cursor() as cur:
+            cur.execute('UPDATE sunday_school_ai_formation_content SET content_json=%s,content_sha256=%s '
+                        'WHERE id=%s AND version=%s', (Json(payload), digest, content_id, '1.0.0'))
+            assert cur.rowcount == 1
+            conn.commit()
+
+    _, _, contents = image(database, email)
+    assert len(contents) == 1
+    payload, digest = contents[0]['content_json'], contents[0]['content_sha256']
+    changed = {'scenarios': [dict(scenario, title='Unapproved seed replacement') for scenario in payload['scenarios']]}
+    changed_digest = hashlib.sha256(json.dumps(changed, ensure_ascii=False, sort_keys=True,
+                                              separators=(',', ':')).encode()).hexdigest()
+    assert changed_digest != digest
+    if changed_field == 'payload':
+        replace_seed(changed, digest)
+    else:
+        replace_seed(payload, changed_digest)
+
+    before = image(database, email)
+    responses = [
+        client.get(BASE+'/scenarios', headers=headers),
+        client.post(start_path, headers=headers, json=fresh_body),
+        client.post(choice_path, headers=headers, json={'choice': 'observe', 'expected_revision': 1}),
+    ]
+    after = image(database, email)
+    statuses = [response.status_code for response in responses]
+    print('LEGACY_SEED_INTEGRITY ' + json.dumps({
+        'field': changed_field, 'statuses': statuses, 'unchanged': after == before,
+        'record_delta': len(after[0])-len(before[0]), 'audit_delta': len(after[1])-len(before[1]),
+    }), flush=True)
+    assert statuses == [409, 409, 409]
+    assert all(response.json() == {'detail': 'Scenario is no longer available for this learner'}
+               for response in responses)
+    assert after == before
+
+    skipped = client.post(choice_path, headers=headers, json={'choice': 'skip', 'expected_revision': 1})
+    assert skipped.status_code == 200 and skipped.json()['session']['status'] == 'completed'
+    replace_seed(payload, digest)
+    listed = client.get(BASE+'/scenarios', headers=headers)
+    assert listed.status_code == 200
+    assert [scenario['id'] for scenario in listed.json()['scenarios']] == [ids['adult']]
+    recovered = client.post(start_path, headers=headers, json=fresh_body)
+    assert recovered.status_code == 201 and recovered.json()['idempotentReplay'] is False

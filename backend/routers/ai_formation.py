@@ -872,9 +872,9 @@ def _approved_scenarios(cur, context: dict[str, str]) -> list[dict[str, Any]]:
         ):
             raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
         source = row["content_json"]
+        if row["content_sha256"] != sha256_text(canonical_json(source)):
+            raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
         if row["content_kind"] in _PRACTICE_CASE_KINDS:
-            if row["content_sha256"] != sha256_text(canonical_json(source)):
-                raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
             projected = project_practice_case_contract(
                 source,
                 content_id=row["id"],
