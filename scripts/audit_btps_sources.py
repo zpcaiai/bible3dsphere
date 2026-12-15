@@ -43,7 +43,11 @@ def read_bytes(path):
         info = os.fstat(stream.fileno())
         require(stat.S_ISREG(info.st_mode) and info.st_size <= MAX_BYTES, "Unsafe input size/type")
         data = stream.read(MAX_BYTES + 1)
+        after = os.fstat(stream.fileno())
     require(len(data) <= MAX_BYTES, "Input grew beyond limit")
+    identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+    require(len(data) == info.st_size and identity(info) == identity(after),
+            "Source input changed while reading")
     return data
 
 
@@ -141,7 +145,8 @@ def export_rows(path, expected_count):
     return rows
 
 
-def audit(archive, recovered=None, database_manifest=None, database_payloads=None):
+def inspect_source(archive, recovered=None, database_manifest=None, database_payloads=None):
+    """Return the report and the exact manifest and payloads used to build it."""
     manifest, supplied = load_source(archive)
     all_payloads = dict(supplied)
     recovered_sources = {}
@@ -156,6 +161,7 @@ def audit(archive, recovered=None, database_manifest=None, database_payloads=Non
             all_payloads[key] = row["payload"]
             recovered_sources[key] = row["source_package_sha256"]
         require(set(all_payloads) == set(manifest), "Recovery does not close exact missing identities")
+    reference_sources = dict(recovered_sources)
     if database_manifest is not None:
         seen = set()
         for row in export_rows(database_manifest, 857):
@@ -166,9 +172,11 @@ def audit(archive, recovered=None, database_manifest=None, database_payloads=Non
             require(valid_digest(row.get("source_package_sha256")), "Missing database source-package digest")
             if key in recovered_sources:
                 require(row["source_package_sha256"] == recovered_sources[key], "Source-package binding mismatch")
+            reference_sources[key] = row["source_package_sha256"]
             seen.add(key)
         require(seen == set(manifest), "Database manifest identity mismatch")
     readback_pids = set()
+    provenance_matched = provenance_unanchored = 0
     if database_payloads is not None:
         seen = set()
         for row in export_rows(database_payloads, 857):
@@ -178,12 +186,18 @@ def audit(archive, recovered=None, database_manifest=None, database_payloads=Non
             require(row.get("content_sha256") == manifest[key], "Full-payload digest field mismatch")
             check_payload(key, row.get("payload"), manifest[key])
             require(valid_digest(row.get("source_package_sha256")), "Missing full-payload provenance digest")
+            if key in reference_sources:
+                require(row["source_package_sha256"] == reference_sources[key],
+                        "Full-payload source-package binding mismatch")
+                provenance_matched += 1
+            else:
+                provenance_unanchored += 1
             require(type(row.get("readback_pid")) is int and row["readback_pid"] > 0, "Missing readback PID")
             readback_pids.add(row["readback_pid"])
             seen.add(key)
         require(seen == set(manifest), "Full-payload identity denominator mismatch")
     missing = sorted(set(manifest) - set(all_payloads))
-    return {
+    report = {
         "scope": "SOURCE_PAYLOAD_AND_EXPORTED_FIELD_HASHES_ONLY",
         "archive_sha256": ARCHIVE_SHA256, "checksum_entries": 85,
         "manifest_versions": 857, "logical_assets": 827, "supplied_payloads": len(supplied),
@@ -192,11 +206,19 @@ def audit(archive, recovered=None, database_manifest=None, database_payloads=Non
         "historical_missing_publication_flags": sum("publication_allowed" not in p for p in all_payloads.values()),
         "database_manifest_matched": database_manifest is not None,
         "database_payloads_recomputed": 857 if database_payloads is not None else 0,
+        "database_payload_provenance_matched": provenance_matched,
+        "database_payload_provenance_unanchored": provenance_unanchored,
         "submitted_readback_pids": sorted(readback_pids),
         "database_connection_performed": False, "source_programs_executed": False,
         "publication_authorized": False, "human_review": "NOT_RUN",
         "release_gate": "BLOCK", "certification": "NOT_CERTIFIED",
     }
+    return report, manifest, all_payloads
+
+
+def audit(archive, recovered=None, database_manifest=None, database_payloads=None):
+    report, _, _ = inspect_source(archive, recovered, database_manifest, database_payloads)
+    return report
 
 
 def main():

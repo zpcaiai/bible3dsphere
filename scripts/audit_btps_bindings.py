@@ -1,8 +1,8 @@
 """Join supplied BTPS snapshot metadata to pinned source identities and bytes.
 
 This read-only CLI authenticates neither the submitted snapshot nor execution.
-Historical aggregate equality does not recompute the unknown range-text recipe,
-prove theological support, or grant review/publication authority.
+An optional pinned inert source archive enables corpus text-hash recomputation.
+Neither path proves theological support or grants review/publication authority.
 """
 from __future__ import annotations
 
@@ -21,6 +21,10 @@ import audit_btps_scripture as scripture
 
 require = source.require
 SOURCE_COMMIT = '1c85c2d02cc23d50815d7e09f04a81a78d1fe41f'
+FINGERPRINT_SOURCE_BYTES = 364647
+FINGERPRINT_SOURCE_SHA256 = '048a9fc65c2a48a062be95172cd86a96b186fab999d22c4c7c0ae8bf62f06dcc'
+FINGERPRINT_SOURCE_MEMBER = 'btps-kae-nic-v1.2.0/src/qualification.py'
+FINGERPRINT_PROGRAM_SHA256 = 'c708e87e6c1cbdac8b90924fb2ad10b649975e0664f391d64d729b418950f111'
 SCOPE = {'project_id': 'empty-frog-24172101', 'branch_id': 'br-restless-dream-aod5j4na',
          'database_name': 'btps_kae_nic02_test'}
 ENVELOPE_FIELDS = {'scope', 'observation', 'rows', 'totalRowCount', 'truncated', 'assurance'}
@@ -206,7 +210,36 @@ def validate_bindings(context, rows, fingerprints):
     return digest
 
 
-def validate_snapshot(context, bindings, fingerprints, corpora):
+def recompute_text_hashes(context, fingerprints, fingerprint_source_archive):
+    """Replay the pinned source's data formula without importing archive code."""
+    raw = source.read_bytes(fingerprint_source_archive)
+    require(len(raw) == FINGERPRINT_SOURCE_BYTES and source.digest(raw) == FINGERPRINT_SOURCE_SHA256,
+            'Pinned fingerprint source archive mismatch')
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        program = archive.read(FINGERPRINT_SOURCE_MEMBER)
+    require(source.digest(program) == FINGERPRINT_PROGRAM_SHA256, 'Fingerprint source member mismatch')
+    expected = {(ref, translation) for ref in context['index'] for translation in context['corpora']}
+    require(len(expected) == 550 and set(fingerprints) == expected, 'Recomputed fingerprint set mismatch')
+    names = {number: name for name, number in context['corpora']['ESV']['book_names'].items()}
+    for reference, translation in sorted(expected):
+        coordinates = context['index'][reference]
+        verses = context['corpora'][translation]['verses']
+        payload = [[names[book], chapter, verse, verses[(book, chapter, verse)]]
+                   for book, chapter, verse in coordinates]
+        # qualification.Canon.resolve uses the original text verbatim, ordered by
+        # expanded coordinate, with canonical English book names in both versions.
+        serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        require(sha256_text(serialized) == fingerprints[(reference, translation)]['text_sha256'],
+                'Recomputed text hash mismatch: ' + translation + ' ' + reference)
+    return {'text_hash_recomputation': 'LOCAL_PINNED_CORPUS_MATCH',
+            'text_hashes_recomputed': len(expected),
+            'range_text_serialization': 'PINNED_V1_2_COORDINATE_TEXT_JSON_UTF8_SHA256',
+            'fingerprint_source': {'archive_sha256': FINGERPRINT_SOURCE_SHA256,
+                                   'source_member': FINGERPRINT_SOURCE_MEMBER,
+                                   'qualification_sha256': FINGERPRINT_PROGRAM_SHA256}}
+
+
+def validate_snapshot(context, bindings, fingerprints, corpora, *, fingerprint_source_archive=None):
     observations = [validate_envelope(bindings, 3580, BINDING_FIELDS),
                     validate_envelope(fingerprints, 550, FINGERPRINT_FIELDS),
                     validate_envelope(corpora, 2, CORPUS_FIELDS)]
@@ -214,7 +247,7 @@ def validate_snapshot(context, bindings, fingerprints, corpora):
     validate_corpora(context, corpora['rows'])
     by_reference, fingerprint_digests = validate_fingerprints(context, fingerprints['rows'])
     binding_digest = validate_bindings(context, bindings['rows'], by_reference)
-    return {'status': 'LOCAL_SUPPLIED_SNAPSHOT_METADATA_JOIN_PASS',
+    result = {'status': 'LOCAL_SUPPLIED_SNAPSHOT_METADATA_JOIN_PASS',
             'scope': 'SUPPLIED_SNAPSHOT_METADATA_JOIN_AND_HISTORICAL_AGGREGATE_BYTES_ONLY',
             'supplied_scope': dict(SCOPE), 'supplied_observation': dict(observations[0]),
             'bindings_matched': len(bindings['rows']), 'fingerprints_matched': len(by_reference),
@@ -227,22 +260,32 @@ def validate_snapshot(context, bindings, fingerprints, corpora):
             'database_connection_performed': False, 'source_programs_executed': False,
             'publication_authority': False, 'independent_verification': 'NOT_RUN',
             'release_gate': 'BLOCK', 'certification': 'NOT_CERTIFIED'}
+    if fingerprint_source_archive is not None:
+        result.update(recompute_text_hashes(context, by_reference, fingerprint_source_archive))
+        result['status'] = 'LOCAL_SUPPLIED_SNAPSHOT_AND_CORPUS_HASH_MATCH'
+        result['scope'] = 'SUPPLIED_SNAPSHOT_JOIN_AND_PINNED_CORPUS_TEXT_HASHES_ONLY'
+    return result
 
 
-def audit(archive, payload_export, corpus_root, bindings_export, fingerprints_export, corpora_export):
+def audit(archive, payload_export, corpus_root, bindings_export, fingerprints_export, corpora_export,
+          *, fingerprint_source_archive=None):
     envelopes = [source.parse_json(source.read_bytes(path))
                  for path in (bindings_export, fingerprints_export, corpora_export)]
-    return validate_snapshot(build_context(archive, payload_export, corpus_root), *envelopes)
+    return validate_snapshot(build_context(archive, payload_export, corpus_root), *envelopes,
+                             fingerprint_source_archive=fingerprint_source_archive)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('archive', 'payload-export', 'corpus-root', 'bindings-export', 'fingerprints-export', 'corpora-export'):
         parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--fingerprint-source-archive', type=Path,
+                        help='Exact inert v1.2.0 ZIP; recompute text hashes without executing its programs')
     args = parser.parse_args()
     try:
         result = audit(args.archive, args.payload_export, args.corpus_root, args.bindings_export,
-                       args.fingerprints_export, args.corpora_export)
+                       args.fingerprints_export, args.corpora_export,
+                       fingerprint_source_archive=args.fingerprint_source_archive)
     except (ValueError, OSError, KeyError, TypeError, zipfile.BadZipFile) as exc:
         print(json.dumps({'status': 'REJECTED', 'error': str(exc), 'release_gate': 'BLOCK'}), file=sys.stderr)
         return 1

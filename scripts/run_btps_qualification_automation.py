@@ -19,8 +19,10 @@ from collections import Counter
 from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 from typing import Any
 import zipfile
 
@@ -55,13 +57,7 @@ def load_all_latest_payloads(archive: Path, recovered: Path) -> tuple[dict[str, 
         work_sources["asset_orders"],
         work_sources["holdout_orders"],
     )
-    manifest, supplied = core.load_source(archive)
-    all_payloads = dict(supplied)
-    for row in core.export_rows(recovered, 207):
-        key = core.identity(row.get("asset_kind"), row.get("asset_id"), row.get("version"))
-        core.require(key in manifest and key not in all_payloads, "Invalid or duplicate recovered payload")
-        core.check_payload(key, row.get("payload"), manifest[key])
-        all_payloads[key] = row["payload"]
+    _, manifest, all_payloads = core.inspect_source(archive, recovered)
     core.require(len(all_payloads) == 857, "Expected all 857 payloads")
 
     latest_keys = review_orders_audit.latest_manifest(manifest)
@@ -188,12 +184,30 @@ def execute_qualification_automation(
                         "ai_precheck_status=EXCLUDED.ai_precheck_status,"
                         "ai_precheck_flags_json=EXCLUDED.ai_precheck_flags_json,"
                         "ai_precheck_sha256=EXCLUDED.ai_precheck_sha256,"
-                        "ai_precheck_ran_at=NOW(),updated_at=NOW()",
+                        "ai_precheck_ran_at=NOW(),updated_at=NOW() "
+                        "WHERE sunday_school_ai_formation_review_work_orders.content_sha256=EXCLUDED.content_sha256",
                         [
                             {**r, "flags_json": Json(r["ai_precheck_flags"])}
                             for r in prechecked_rows
                         ],
                         page_size=250,
+                    )
+
+                    # execute_batch exposes only its last statement's rowcount.
+                    # Check every expected binding while the UPSERT row locks are
+                    # still held, before writing a protocol or committing anything.
+                    cur.execute(
+                        "SELECT COUNT(*) FROM unnest(%s::text[],%s::text[]) "
+                        "AS expected(slot_id,content_sha256) "
+                        "JOIN sunday_school_ai_formation_review_work_orders AS actual "
+                        "ON actual.slot_id=expected.slot_id "
+                        "AND actual.content_sha256::text=expected.content_sha256",
+                        ([r["slot_id"] for r in prechecked_rows],
+                         [r["content_sha256"] for r in prechecked_rows]),
+                    )
+                    core.require(
+                        cur.fetchone()[0] == len(prechecked_rows),
+                        "Existing work-order slot has a different content_sha256",
                     )
 
                     cur.execute(
@@ -369,6 +383,24 @@ def execute_qualification_automation(
     }
 
 
+def require_fresh_report(output: Path) -> None:
+    try:
+        output.lstat()
+    except FileNotFoundError:
+        return
+    raise FileExistsError("OUTPUT_REPORT_ALREADY_EXISTS")
+
+
+def write_fresh_report(output: Path, encoded: str) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".btps-preaudit-",
+                                     dir=output.parent) as staged:
+        staged.write(encoded)
+        staged.flush()
+        os.fsync(staged.fileno())
+        os.link(staged.name, output, follow_symlinks=False)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
@@ -377,9 +409,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--protocol-id", default="btps-r1-holdout-200-v1")
     parser.add_argument("--sampling-seed", type=int, default=20261206)
     parser.add_argument("--database-url", default=None)
-    parser.add_argument("--output-report", type=Path, default=None)
+    parser.add_argument("--output-report", type=Path, default=None, help="Create a new JSON report without replacing files")
     args = parser.parse_args(argv)
     try:
+        if args.output_report is not None:
+            require_fresh_report(args.output_report)
         report = execute_qualification_automation(
             archive=args.archive,
             recovered=args.recovered_export,
@@ -394,8 +428,13 @@ def main(argv: list[str] | None = None) -> int:
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     if args.output_report is not None:
-        args.output_report.parent.mkdir(parents=True, exist_ok=True)
-        args.output_report.write_text(encoded, encoding="utf-8")
+        try:
+            write_fresh_report(args.output_report, encoded)
+        except OSError as exc:
+            print(json.dumps({"status": "REPORT_WRITE_FAILED", "error": str(exc),
+                              "database_persisted": report["database_persistence"]["persisted"],
+                              "release_gate": "BLOCK"}), file=sys.stderr)
+            return 1
     sys.stdout.write(encoded)
     return 0
 

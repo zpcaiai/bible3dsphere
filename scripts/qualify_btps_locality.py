@@ -39,6 +39,35 @@ def confirmed_missing(code: int, output: str, name: str) -> bool:
     return bool(lines) and lines[-1] in expected and lines[:-1] in ([], ['[]'])
 
 
+def inspect_image(command, image: str) -> dict:
+    """Observe the exact cached image without allocating a container."""
+    code, output = command(['image', 'inspect', image], check=False)
+    observation = {'image': image, 'exit_code': code, 'status': 'INCONCLUSIVE'}
+    if type(code) is not int:
+        return observation
+    if code != 0:
+        missing = f'Error response from daemon: No such image: {image}'
+        if code == 1 and output.strip().splitlines() in ([missing], ['[]', missing]):
+            observation['status'] = 'MISSING'
+        return observation
+
+    try:
+        rows = json.loads(output)
+    except json.JSONDecodeError:
+        return observation
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return observation
+    meta = rows[0]
+    config, architecture = meta.get('Config'), meta.get('Architecture')
+    if (meta.get('Id') != image or meta.get('Os') != 'linux'
+            or not isinstance(architecture, str) or not architecture.strip()
+            or not isinstance(config, dict) or config.get('Volumes') not in (None, {})):
+        observation['status'] = 'REJECTED_POLICY'
+        return observation
+    observation.update(status='ADMITTED', architecture=architecture)
+    return observation
+
+
 def release_fence(code: int, output: str, name: str, fence: Path) -> None:
     if not confirmed_missing(code, output, name):
         raise RuntimeError('UNKNOWN_INSPECTION_KEEP_FENCE')
@@ -107,7 +136,7 @@ def inventory(output: Path) -> int:
     elmos = Path('/Users/stephen/DevProjects/AIProjects/elmos')
     coord = elmos/'.ai-progress'
     expected_tools = {
-        elmos/'tooling/bytecode_owned_process.py': '93ed9723f35608ce2de29affe1d824abff42c9ac8760f27f3bab48b9afd27736',
+        elmos/'tooling/bytecode_owned_process.py': '0bfa862af945950fb845cddc730ba23d017e207c5e1e4d408b2c99d5960a0d7d',
         Path('/Users/stephen/.codex/visualizations/2026/12/03/01a23b3f-d3d3-7ba1-b8c3-c5542e653caa/v110/local-pg17/owned_pg17.py'):
             'b74f790135050835aec89ed407ba504af623117b870df2689d55c65ef26d5e61',
     }
@@ -187,11 +216,16 @@ def inventory(output: Path) -> int:
         daemon[:] = ['--host', endpoint]
         _, text = command(['info', '--format', '{{.ID}}'])
         record['daemon_id'], record['daemon_endpoint'] = text.strip(), endpoint
-        for image, python in IMAGES.items():
-            _, text = command(['image', 'inspect', image])
-            meta = json.loads(text)[0]
-            if meta['Id'] != image or meta['Os'] != 'linux' or meta.get('Config', {}).get('Volumes'):
-                raise ValueError('UNEXPECTED_IMAGE')
+        if not record['daemon_id']:
+            raise RuntimeError('DAEMON_ID_UNAVAILABLE')
+        image_admission = [inspect_image(command, image) for image in IMAGES]
+        check_daemon()
+        record['image_admission'] = image_admission
+        if any(row['status'] != 'ADMITTED' for row in image_admission):
+            raise RuntimeError('IMAGE_ADMISSION_DENIED')
+        for admitted in image_admission:
+            image = admitted['image']
+            python = IMAGES[image]
             name = 'btps-locality-probe-'+uuid.uuid4().hex
             durable(fence, {'owner': owner, 'name': name, 'image': image,
                             'daemon': endpoint, 'receipt': str(output/'receipt.json')})
@@ -224,7 +258,7 @@ def inventory(output: Path) -> int:
             code, text = command(['start', '--attach', name], check=False)
             value = json.loads(text) if code == 0 else {'probe': 'UNAVAILABLE', 'exit_code': code}
             missing = validate_probe(value) if code == 0 else list(MODULES)
-            record['images'].append({'image': image, 'architecture': meta['Architecture'],
+            record['images'].append({'image': image, 'architecture': admitted['architecture'],
                                       'observation': value, 'missing_modules': missing,
                                       'capability_only': True, 'source_acceptance': 'NOT_RUN'})
             _, text = command(['container', 'inspect', name])

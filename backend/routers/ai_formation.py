@@ -13,7 +13,7 @@ from typing import Any, get_args
 from fastapi import APIRouter, HTTPException, Query, Request
 import psycopg2
 from psycopg2.errors import LockNotAvailable
-from psycopg2.extras import Json, RealDictCursor
+from psycopg2.extras import Json, RealDictCursor, execute_values
 from pydantic import ValidationError
 
 from ai_formation import BATCHES, MODULE_MANIFEST, TRACKS
@@ -87,6 +87,7 @@ _HUMAN_GATE_AUTHORITY = {
 
 
 def init_ai_formation_router(*, get_db, release_db, get_session_user, is_admin=None) -> None:
+    schema_catalog()
     _state.update(locals())
 
 
@@ -494,6 +495,8 @@ def delete_record(record_id: uuid.UUID, request: Request) -> dict[str, Any]:
     conn = _connection()
     try:
         with conn.cursor() as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Record erasure requires an explicit database transaction")
             _owner(cur, email)
             _lock_learner_context(cur, tenant_id, email, exclusive=True)
             cur.execute(
@@ -549,6 +552,8 @@ def delete_all_records(request: Request) -> dict[str, Any]:
     conn = _connection()
     try:
         with conn.cursor() as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Record erasure requires an explicit database transaction")
             _owner(cur, email)
             _lock_learner_context(cur, tenant_id, email, exclusive=True)
             cur.execute(
@@ -1240,6 +1245,8 @@ def review_content(content_id: str, version: str, body: ContentReviewCreate, req
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Content review requires an explicit database transaction")
             _require_current_admin(cur, reviewer["email"])
             cur.execute(
                 "SELECT batch_id,content_sha256,required_reviews_json,created_by,published_at,source_provenance_json FROM sunday_school_ai_formation_content "
@@ -1349,6 +1356,8 @@ def publish_content(content_id: str, version: str, body: ContentPublicationReque
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Content publication requires an explicit database transaction")
             checker = _state.get("is_admin")
             if not checker or not checker(publisher["email"], cursor=cur):
                 raise HTTPException(status_code=403, detail="Current publisher permission is required")
@@ -1413,6 +1422,8 @@ def retire_content(content_id: str, version: str, request: Request) -> dict[str,
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Content retirement requires an explicit database transaction")
             _require_current_admin(cur, admin["email"])
             cur.execute(
                 "SELECT id FROM sunday_school_ai_formation_content WHERE id=%s AND version=%s "
@@ -1504,6 +1515,8 @@ def add_release_evidence(body: ReleaseEvidenceV1, request: Request) -> dict[str,
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Release evidence recording requires an explicit database transaction")
             _require_current_admin(cur, admin["email"])
             cur.execute(
                 "INSERT INTO sunday_school_ai_formation_release_evidence"
@@ -1541,6 +1554,8 @@ def create_release_decision(body: ReleaseDecisionCreate, request: Request) -> di
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Release decision recording requires an explicit database transaction")
             _require_current_admin(cur, admin["email"])
             cur.execute(
                 "SELECT artifact_id,artifact_version,environment,artifact_sha256,gate,result,command,exit_code,executed_at,human_reviewer "
@@ -1612,6 +1627,8 @@ def purge_expired_records(request: Request) -> dict[str, Any]:
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Retention purge requires an explicit database transaction")
             _require_current_admin(cur, admin["email"])
             _require_retention_purge_db_authority(cur)
             cur.execute(
@@ -1685,6 +1702,8 @@ def sync_and_precheck_work_orders(body: WorkOrderSyncBatchRequest, request: Requ
         processed = 0
         flagged = 0
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Work-order sync requires an explicit database transaction")
             _require_current_admin(cur, admin["email"])
             for item in body.items:
                 if len(item.roles) != len(set(item.roles)):
@@ -1725,7 +1744,9 @@ def sync_and_precheck_work_orders(body: WorkOrderSyncBatchRequest, request: Requ
                         "ai_precheck_status=EXCLUDED.ai_precheck_status,"
                         "ai_precheck_flags_json=EXCLUDED.ai_precheck_flags_json,"
                         "ai_precheck_sha256=EXCLUDED.ai_precheck_sha256,"
-                        "ai_precheck_ran_at=NOW(),updated_at=NOW()",
+                        "ai_precheck_ran_at=NOW(),updated_at=NOW() "
+                        "WHERE sunday_school_ai_formation_review_work_orders.content_sha256=EXCLUDED.content_sha256 "
+                        "RETURNING slot_id",
                         (
                             slot_id,
                             item.asset_kind,
@@ -1741,6 +1762,9 @@ def sync_and_precheck_work_orders(body: WorkOrderSyncBatchRequest, request: Requ
                             packet["ai_precheck_sha256"],
                         ),
                     )
+                    persisted = cur.fetchone()
+                    if not persisted or persisted["slot_id"] != slot_id:
+                        raise HTTPException(status_code=409, detail="Existing work-order slot has a different content_sha256")
                     processed += 1
                     if packet["ai_precheck_status"] == "ADVISORY_RISK_FLAGGED":
                         flagged += 1
@@ -1841,14 +1865,29 @@ def assign_review_work_order(slot_id: str, body: WorkOrderAssignRequest, request
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             _require_current_admin(cur, admin["email"])
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Reviewer assignment requires an explicit database transaction")
             cur.execute(
-                "SELECT slot_id,required_role,assignment_status,content_id,content_version "
+                "SELECT slot_id,asset_kind,asset_id,required_role,assignment_status,content_id,content_version "
                 "FROM sunday_school_ai_formation_review_work_orders WHERE slot_id=%s FOR UPDATE NOWAIT",
                 (slot_id,),
             )
             wo = cur.fetchone()
             if not wo:
                 raise HTTPException(status_code=404, detail="Work-order slot not found")
+            cur.execute(
+                "SELECT pg_catalog.current_setting('transaction_isolation') AS isolation, "
+                "pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended("
+                "pg_catalog.jsonb_build_array('btps:work-order-assignment:v1',"
+                "'sunday_school_ai_formation_review_work_orders'::regclass::oid,"
+                "%s::text,%s::text,%s::text)::text,0)) AS acquired",
+                (wo["asset_kind"], wo["asset_id"], wo["content_version"]),
+            )
+            assignment_lock = cur.fetchone()
+            if assignment_lock["isolation"] != "read committed":
+                raise HTTPException(status_code=409, detail="Reviewer assignment requires READ COMMITTED isolation")
+            if not assignment_lock["acquired"]:
+                raise HTTPException(status_code=409, detail="Asset reviewer assignments are being changed")
             if wo["assignment_status"] not in {"PENDING_UNASSIGNED", "REVOKED_REOPENED", "ASSIGNED"}:
                 raise HTTPException(status_code=409, detail="Completed work-order slot cannot be reassigned without reopening")
             role = wo["required_role"]
@@ -1900,6 +1939,8 @@ def bind_review_work_order(slot_id: str, body: WorkOrderBindReviewRequest, reque
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Work-order review binding requires an explicit database transaction")
             _require_current_admin(cur, actor["email"])
             cur.execute(
                 "SELECT slot_id,content_id,content_version,content_sha256,required_role,"
@@ -2010,6 +2051,8 @@ def create_blind_protocol(body: BlindProtocolCreateRequest, request: Request) ->
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Blind protocol creation requires an explicit database transaction")
             _require_current_admin(cur, admin["email"])
             cur.execute(
                 "INSERT INTO sunday_school_ai_formation_blind_protocols"
@@ -2026,13 +2069,15 @@ def create_blind_protocol(body: BlindProtocolCreateRequest, request: Request) ->
                     admin["email"].strip(),
                 ),
             )
-            for s in slots:
-                cur.execute(
-                    "INSERT INTO sunday_school_ai_formation_blind_slots"
-                    "(protocol_id,slot_id,topic_id,focus,stratum,sample_id,slot_status) "
-                    "VALUES(%s,%s,%s,%s,%s,%s,'NOT_AUTHORED')",
-                    (body.protocol_id, s["slot_id"], s["topic_id"], s["focus"], s["stratum"], s["sample_id"]),
-                )
+            execute_values(
+                cur,
+                "INSERT INTO sunday_school_ai_formation_blind_slots"
+                "(protocol_id,slot_id,topic_id,focus,stratum,sample_id,slot_status) VALUES %s",
+                [(body.protocol_id, s["slot_id"], s["topic_id"], s["focus"], s["stratum"], s["sample_id"])
+                 for s in slots],
+                template="(%s,%s,%s,%s,%s,%s,'NOT_AUTHORED')",
+                page_size=200,
+            )
             _write_audit(
                 cur,
                 actor_email=admin["email"],
@@ -2075,6 +2120,8 @@ def lock_blind_protocol(protocol_id: str, body: BlindProtocolLockRequest, reques
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Blind protocol locking requires an explicit database transaction")
             _require_current_admin(cur, chair["email"])
             cur.execute(
                 "SELECT protocol_id,protocol_creator,committee_status "
@@ -2137,6 +2184,8 @@ def seal_blind_slot(protocol_id: str, slot_id: str, body: BlindSlotSealRequest, 
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Blind slot sealing requires an explicit database transaction")
             _require_current_admin(cur, author["email"])
             cur.execute(
                 "SELECT protocol_creator,committee_status "
@@ -2309,6 +2358,8 @@ def submit_blind_rating(
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Blind rating submission requires an explicit database transaction")
             _require_current_admin(cur, evaluator["email"])
             cur.execute(
                 "SELECT protocol_creator,committee_status "
@@ -2406,6 +2457,8 @@ def adjudicate_blind_slot(
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Blind adjudication requires an explicit database transaction")
             _require_current_admin(cur, adjudicator["email"])
             cur.execute(
                 "SELECT protocol_creator,committee_status "
