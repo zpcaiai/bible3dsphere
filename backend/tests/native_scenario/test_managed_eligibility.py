@@ -218,6 +218,51 @@ def test_inactive_latest_context_blocks_learner_use_without_fallback(managed, tr
         assert_progress(managed, choose(managed, 'skip'), after, image(database, email), 'skip')
 
 
+@pytest.mark.parametrize('conflict', ['age', 'status'])
+def test_equal_latest_context_timestamps_do_not_grant_learner_authority(managed, conflict):
+    client, database, email, headers, ids, _, first, session_id = managed
+    second = save(client, headers, context('adult' if conflict == 'age' else '7_12'))
+    if conflict == 'status':
+        paused = client.post(BASE+'/records/'+second+'/transition', headers=headers,
+                             json={'transition': 'pause', 'expected_revision': 1})
+        assert paused.status_code == 200 and paused.json()['record']['status'] == 'paused'
+    with closing(database()) as conn, conn.cursor() as cur:
+        cur.execute('UPDATE sunday_school_ai_formation_records SET updated_at=statement_timestamp() '
+                    'WHERE tenant_id=%s AND email=%s AND id IN (%s,%s) RETURNING updated_at,pg_backend_pid()',
+                    ('personal:'+email, email, first, second))
+        observations = cur.fetchall()
+        assert len(observations) == 2 and observations[0] == observations[1] and observations[0][1] > 0
+        conn.commit()
+
+    before = image(database, email)
+    start = {'scenario_id': ids['elementary'], 'retention_days': 1,
+             'idempotency_key': next(row['idempotency_key'] for row in before[0] if row['id'] == session_id)}
+    responses = [
+        client.get(BASE+'/content?batch_id=10', headers=headers),
+        client.get(BASE+'/scenarios', headers=headers),
+        client.post(BASE+'/scenarios/sessions', headers=headers,
+                    json=dict(start, idempotency_key='tie-'+uuid.uuid4().hex)),
+        client.post(BASE+'/scenarios/sessions', headers=headers, json=start),
+        choose(managed),
+    ]
+    after = image(database, email)
+    statuses = [response.status_code for response in responses]
+    print('AMBIGUOUS_LEARNER_CONTEXT_POSTIMAGE '+json.dumps({
+        'conflict': conflict, 'backend_pid': observations[0][1], 'statuses': statuses, 'unchanged': before == after,
+    }, sort_keys=True), flush=True)
+    assert statuses == [409, 409, 409, 409, 409]
+    assert all(response.json() == {'detail': 'Stored learner context order requires correction'}
+               for response in responses)
+    assert before == after
+
+    if conflict == 'status':
+        assert_progress(managed, choose(managed, 'safety_interrupt'), after, image(database, email), 'safety_interrupt')
+    else:
+        save(client, headers, context('7_12'))
+        current = image(database, email)
+        assert_progress(managed, choose(managed), current, image(database, email), 'observe')
+
+
 def test_explicit_context_correction_restores_existing_managed_session(managed):
     client, database, email, headers, _, _, context_id, _ = managed
     with changed(managed, 'consent_withdrawn'):

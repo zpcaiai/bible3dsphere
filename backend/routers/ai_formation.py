@@ -182,16 +182,22 @@ def _connection():
 def _saved_learner_context(cur, tenant_id: str, email: str) -> dict[str, str] | None:
     _lock_learner_context(cur, tenant_id, email, exclusive=False)
     cur.execute(
-        "SELECT status,COALESCE(payload_json->>'age_band',payload_json->>'ageBand') AS age_band,"
+        "SELECT status,updated_at,COALESCE(payload_json->>'age_band',payload_json->>'ageBand') AS age_band,"
         "COALESCE(payload_json->>'role','learner') AS role,payload_json->'consent' AS consent "
         "FROM sunday_school_ai_formation_records "
         "WHERE tenant_id=%s AND email=%s AND deleted_at IS NULL "
         "AND (record_type='learner_context' OR schema_name='learner-context') "
-        "ORDER BY updated_at DESC LIMIT 1",
+        "ORDER BY updated_at DESC LIMIT 2",
         (tenant_id, email),
     )
-    row = cur.fetchone()
-    if not row or row["status"] != "active" or not row.get("age_band"):
+    newest = cur.fetchall()
+    if not newest:
+        return None
+    row = newest[0]
+    # Record identifiers cannot establish which tied update came last.
+    if len(newest) == 2 and row["updated_at"] == newest[1]["updated_at"]:
+        raise HTTPException(status_code=409, detail="Stored learner context order requires correction")
+    if row["status"] != "active" or not row.get("age_band"):
         return None
     if (
         row["age_band"] not in get_args(LearnerContextV1.model_fields["age_band"].annotation)
