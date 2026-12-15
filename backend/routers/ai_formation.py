@@ -33,6 +33,7 @@ from ai_formation.contracts import (
     ContentPublicationRequest,
     ContentReviewCreate,
     LearnerContextV1,
+    PracticeCaseSessionV1,
     RecordEnvelopeCreate,
     RecordEnvelopePatch,
     RecordStateTransition,
@@ -303,6 +304,8 @@ def create_record(body: RecordEnvelopeCreate, request: Request) -> dict[str, Any
     _require_enabled()
     user = _user(request)
     tenant_id, email = _identity(user["email"])
+    if body.record_type == RecordType.SCENARIO_SESSION and "practice_case_source" in body.payload:
+        raise HTTPException(status_code=422, detail="Practice case source is assigned by the scenario start route")
     batch_id, schema_name, schema_version, normalized = _normalize_record(body, tenant_id=tenant_id, email=email)
     canonical = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     payload_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -403,7 +406,8 @@ def update_record(record_id: uuid.UUID, body: RecordEnvelopePatch, request: Requ
             _owner(cur, email)
             _lock_learner_context(cur, tenant_id, email, exclusive=True)
             cur.execute(
-                "SELECT record_type,schema_name,revision FROM sunday_school_ai_formation_records "
+                "SELECT record_type,schema_name,revision,payload_json ? 'practice_case_source' AS bound_practice_case "
+                "FROM sunday_school_ai_formation_records "
                 "WHERE id=%s AND tenant_id=%s AND email=%s AND deleted_at IS NULL FOR UPDATE",
                 (str(record_id), tenant_id, email),
             )
@@ -412,6 +416,10 @@ def update_record(record_id: uuid.UUID, body: RecordEnvelopePatch, request: Requ
                 raise HTTPException(status_code=404, detail="AI formation record not found")
             if current["revision"] != body.expected_revision:
                 raise HTTPException(status_code=409, detail="Record was updated by another request")
+            if current["record_type"] == RecordType.SCENARIO_SESSION and (
+                current["bound_practice_case"] or "practice_case_source" in body.payload
+            ):
+                raise HTTPException(status_code=409, detail="Bound practice case sessions must use the choices route")
             schema_version, normalized = _validate_existing(
                 current["schema_name"], current["record_type"], body.payload, tenant_id=tenant_id, email=email
             )
@@ -888,6 +896,12 @@ def _approved_scenarios(cur, context: dict[str, str]) -> list[dict[str, Any]]:
     return results
 
 
+def _practice_case_source(scenario: dict[str, Any]) -> dict[str, str] | None:
+    if "caseContract" not in scenario:
+        return None
+    return {"content_id": scenario["contentId"], "content_sha256": scenario["contentSha256"]}
+
+
 @router.get("/scenarios")
 def list_scenarios(request: Request) -> dict[str, Any]:
     _require_enabled()
@@ -923,10 +937,17 @@ def start_scenario_session(body: ScenarioStartRequest, request: Request) -> dict
             scenario = next((item for item in _approved_scenarios(cur, context) if item["id"] == body.scenario_id), None)
             if not scenario:
                 raise HTTPException(status_code=404, detail="Approved age-appropriate scenario not found")
-            payload = ScenarioSessionV1(
-                scenario_id=scenario["id"], scenario_version=scenario["contentVersion"],
-                current_node_id="opening", choice_ids=[], status="active",
-            ).model_dump(mode="json")
+            opening: dict[str, Any] = {
+                "scenario_id": scenario["id"],
+                "scenario_version": scenario["contentVersion"],
+                "current_node_id": "opening",
+                "status": "active",
+            }
+            source = _practice_case_source(scenario)
+            if source is not None:
+                opening["practice_case_source"] = source
+            model = PracticeCaseSessionV1 if source is not None else ScenarioSessionV1
+            payload = model.model_validate(opening).model_dump(mode="json")
             canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             payload_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
             lookup_sql = (
@@ -1011,17 +1032,20 @@ def choose_scenario_path(session_id: uuid.UUID, body: ScenarioChoiceRequest, req
                 status = "paused"
                 payload["status"] = "safety_interrupted"
             try:
-                normalized = ScenarioSessionV1.model_validate(payload).model_dump(mode="json")
+                model = PracticeCaseSessionV1 if "practice_case_source" in payload else ScenarioSessionV1
+                normalized = model.model_validate(payload).model_dump(mode="json")
             except ValidationError as invalid:
                 raise HTTPException(status_code=409, detail="Stored scenario history cannot accept this choice") from invalid
             if current["batch_id"] == "10" and body.choice not in {"skip", "safety_interrupt"}:
                 context = _saved_learner_context(cur, tenant_id, email)
                 if context is None:
                     raise HTTPException(status_code=409, detail="Saved learner context is required before scenarios")
+                source = normalized.get("practice_case_source")
                 try:
                     eligible = any(
                         item["id"] == normalized["scenario_id"]
                         and item["contentVersion"] == normalized["scenario_version"]
+                        and _practice_case_source(item) == source
                         for item in _approved_scenarios(cur, context)
                     )
                 except (AttributeError, KeyError, TypeError, ValueError) as invalid_source:

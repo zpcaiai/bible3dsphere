@@ -199,3 +199,122 @@ def test_content_respects_case_role_audience(
         }, sort_keys=True), flush=True)
         assert seen['adult_learner'] == (True, True)
         assert seen['adult_parent'] == (False, False)
+
+
+@pytest.fixture
+def practice_session(case_runtime_service, actors, isolated_rate_limits, monkeypatch):
+    client, database, _, _ = case_runtime_service
+    team, (publisher, _), learners = actors
+    _configure_env(monkeypatch, team, publisher)
+    _, headers, _ = learners['adult_learner']
+    case_id = 'SYN-BINDING-' + uuid.uuid4().hex[:10].upper()
+    content_id = 'curriculum.batch10.case.' + case_id.lower()
+    replacement_id = content_id + '.replacement'
+    payload = _synthetic_approved_case(case_id)
+    body = {'scenario_id': case_id.lower(), 'idempotency_key': 'bind-' + uuid.uuid4().hex, 'retention_days': 7}
+    with (
+        _inserted_case_row(database, content_id=content_id, version='1', payload=payload,
+                           review_status='approved', published=True),
+        _inserted_case_row(database, content_id=replacement_id, version='1', payload=payload,
+                           review_status='approved'),
+    ):
+        created = client.post(f'{BASE}/scenarios/sessions', headers=headers, json=body)
+        assert created.status_code == 201, created.text
+        session = created.json()['session']
+        try:
+            yield client, database, headers, content_id, replacement_id, payload, body, session
+        finally:
+            with closing(database()) as conn, conn.cursor() as cur:
+                cur.execute('DELETE FROM sunday_school_ai_formation_audit WHERE resource_id=%s', (session['id'],))
+                cur.execute('DELETE FROM sunday_school_ai_formation_records WHERE id=%s', (session['id'],))
+                conn.commit()
+
+
+def _bound_session_image(database, session_id):
+    with closing(database()) as conn, conn.cursor() as cur:
+        cur.execute('SELECT pg_backend_pid(),payload_json,payload_hash,status,revision '
+                    'FROM sunday_school_ai_formation_records WHERE id=%s', (session_id,))
+        pid, *record = cur.fetchone()
+        cur.execute('SELECT count(*) FROM sunday_school_ai_formation_audit WHERE resource_id=%s', (session_id,))
+        return pid, (record, cur.fetchone()[0])
+
+
+@pytest.mark.parametrize('drift', ['payload_hash', 'content_id'])
+def test_case_session_rejects_same_version_source_drift(practice_session, drift):
+    client, database, headers, content_id, replacement_id, payload, body, session = practice_session
+    sid = session['id']
+    path = f'{BASE}/scenarios/sessions'
+    assert client.post(path, headers=headers, json=body).json()['idempotentReplay'] is True
+    _, before = _bound_session_image(database, sid)
+
+    with closing(database()) as conn, conn.cursor() as cur:
+        if drift == 'payload_hash':
+            changed = dict(payload, title='Revised content for the same synthetic version')
+            cur.execute('UPDATE sunday_school_ai_formation_content SET content_json=%s,content_sha256=%s '
+                        "WHERE id=%s AND version='1'", (Json(changed), _digest(changed), content_id))
+            assert cur.rowcount == 1
+        else:
+            cur.execute("UPDATE sunday_school_ai_formation_content SET retired_at=NOW() WHERE id=%s AND version='1'",
+                        (content_id,))
+            assert cur.rowcount == 1
+            cur.execute("UPDATE sunday_school_ai_formation_content SET published_at=NOW() WHERE id=%s AND version='1'",
+                        (replacement_id,))
+            assert cur.rowcount == 1
+        conn.commit()
+
+    retry = client.post(path, headers=headers, json=body)
+    choice = client.post(f'{path}/{sid}/choices', headers=headers, json={'choice': 'observe', 'expected_revision': 1})
+    pid, after = _bound_session_image(database, sid)
+    print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+        'label': 'bound_case_drift_' + drift, 'backend_pid': pid, 'sha256': _digest(after),
+        'unchanged': after == before, 'retry': retry.status_code, 'choice': choice.status_code,
+    }, sort_keys=True), flush=True)
+    assert [retry.status_code, choice.status_code] == [409, 409]
+    assert choice.json() == {'detail': UNAVAILABLE}
+    assert pid > 0 and before == after
+
+
+def test_case_source_binding_is_owned_by_the_start_route(practice_session):
+    client, database, headers, content_id, _, payload, _, session = practice_session
+    sid = session['id']
+    _, before = _bound_session_image(database, sid)
+    unbound = {name: value for name, value in session['payload_json'].items() if name != 'practice_case_source'}
+    binding = {'content_id': content_id, 'content_sha256': _digest(payload)}
+    forged = client.post(f'{BASE}/records', headers=headers, json={
+        'record_type': 'scenario_session', 'payload': dict(unbound, practice_case_source=binding),
+        'idempotency_key': 'forged-' + uuid.uuid4().hex,
+    })
+    replaced = client.patch(f'{BASE}/records/{sid}', headers=headers,
+                            json={'payload': unbound, 'expected_revision': 1})
+    pid, after = _bound_session_image(database, sid)
+    print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+        'label': 'bound_case_server_owned', 'backend_pid': pid, 'sha256': _digest(after),
+        'unchanged': after == before, 'forged': forged.status_code, 'replacement': replaced.status_code,
+    }, sort_keys=True), flush=True)
+    assert [forged.status_code, replaced.status_code] == [422, 409]
+    assert session['payload_json']['practice_case_source'] == binding
+    assert pid > 0 and before == after
+
+
+def test_unbound_existing_case_session_can_only_exit_safely(practice_session):
+    client, database, headers, _, _, _, _, session = practice_session
+    sid = session['id']
+    unbound = {name: value for name, value in session['payload_json'].items() if name != 'practice_case_source'}
+    with closing(database()) as conn, conn.cursor() as cur:
+        cur.execute('UPDATE sunday_school_ai_formation_records SET payload_json=%s,payload_hash=%s WHERE id=%s',
+                    (Json(unbound), _digest(unbound), sid))
+        assert cur.rowcount == 1
+        conn.commit()
+    _, before = _bound_session_image(database, sid)
+    path = f'{BASE}/scenarios/sessions/{sid}/choices'
+    choice = client.post(path, headers=headers, json={'choice': 'observe', 'expected_revision': 1})
+    pid, after = _bound_session_image(database, sid)
+    print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+        'label': 'legacy_case_without_binding', 'backend_pid': pid, 'sha256': _digest(after),
+        'unchanged': before == after, 'choice': choice.status_code,
+    }, sort_keys=True), flush=True)
+    assert choice.status_code == 409
+    assert choice.json() == {'detail': UNAVAILABLE}
+    assert pid > 0 and before == after
+    stopped = client.post(path, headers=headers, json={'choice': 'safety_interrupt', 'expected_revision': 1})
+    assert stopped.status_code == 200 and stopped.json()['session']['status'] == 'paused'
