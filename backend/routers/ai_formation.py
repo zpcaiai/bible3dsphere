@@ -759,7 +759,7 @@ def project_practice_case_contract(
     if not allow_draft_source and (
         source.get("publication_allowed") is not True
         or source.get("review_status") != "APPROVED"
-        or safety_disposition.endswith("_NO_LEARNER_RELEASE")
+        or safety_disposition != "LEARNER_SAFE_BOUNDED_PRACTICE"
     ):
         raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
     options = source.get("options")

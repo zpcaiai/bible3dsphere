@@ -88,6 +88,11 @@ def test_learner_routes_require_explicit_case_approval(
     pytest.param('unconfirmed', 'practice-case', {'review_status': 'REVIEW_IN_PROGRESS'}, id='unconfirmed'),
     pytest.param('disabled', 'cases', {'publication_allowed': False}, id='disabled'),
     pytest.param('invalid_projection', 'practice-case', {'options': []}, id='invalid_projection'),
+    pytest.param('safety_hold', 'practice-case', {'safety_disposition': 'HIGH_RISK_HOLD'}, id='safety_hold'),
+    pytest.param('safety_crisis', 'cases', {'safety_disposition': 'CRISIS_ESCALATION'}, id='safety_crisis'),
+    pytest.param('safety_safeguarding', 'practice-case',
+                 {'safety_disposition': 'SAFEGUARDING_ESCALATION'}, id='safety_safeguarding'),
+    pytest.param('safety_unknown', 'cases', {'safety_disposition': 'UNRECOGNIZED'}, id='safety_unknown'),
 ])
 def test_ineligible_case_cannot_commit_publication(
     case_runtime_service, actors, isolated_rate_limits, monkeypatch, defect, content_kind, overrides
@@ -237,6 +242,46 @@ def _bound_session_image(database, session_id):
         pid, *record = cur.fetchone()
         cur.execute('SELECT count(*) FROM sunday_school_ai_formation_audit WHERE resource_id=%s', (session_id,))
         return pid, (record, cur.fetchone()[0])
+
+
+@pytest.mark.parametrize('disposition', ['HIGH_RISK_HOLD', 'UNRECOGNIZED'])
+def test_unsafe_case_disposition_blocks_learner_routes(practice_session, disposition):
+    client, database, headers, content_id, _, payload, body, session = practice_session
+    sid = session['id']
+    unsafe_source = dict(payload, safety_disposition=disposition)
+    with closing(database()) as conn, conn.cursor() as cur:
+        cur.execute("UPDATE sunday_school_ai_formation_content SET content_json=%s,content_sha256=%s "
+                    "WHERE id=%s AND version='1'", (Json(unsafe_source), _digest(unsafe_source), content_id))
+        assert cur.rowcount == 1
+        conn.commit()
+
+    key = 'unsafe-start-' + uuid.uuid4().hex
+    _, before = _bound_session_image(database, sid)
+    try:
+        content = client.get(f'{BASE}/content?batch_id=10', headers=headers)
+        catalog = client.get(f'{BASE}/scenarios', headers=headers)
+        start = client.post(f'{BASE}/scenarios/sessions', headers=headers, json=dict(body, idempotency_key=key))
+        choice = client.post(f'{BASE}/scenarios/sessions/{sid}/choices', headers=headers,
+                             json={'choice': 'observe', 'expected_revision': 1})
+        pid, after = _bound_session_image(database, sid)
+        with closing(database()) as conn, conn.cursor() as cur:
+            cur.execute('SELECT count(*) FROM sunday_school_ai_formation_records WHERE idempotency_key=%s', (key,))
+            new_rows = cur.fetchone()[0]
+        responses = (content, catalog, start, choice)
+        statuses = [response.status_code for response in responses]
+        print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+            'label': 'learner_disposition_' + disposition, 'backend_pid': pid, 'sha256': _digest(after),
+            'unchanged': after == before, 'statuses': statuses, 'new_rows': new_rows,
+        }, sort_keys=True), flush=True)
+        assert statuses == [409, 409, 409, 409]
+        assert all(response.json() == {'detail': UNAVAILABLE} for response in responses)
+        assert pid > 0 and after == before and new_rows == 0
+    finally:
+        with closing(database()) as conn, conn.cursor() as cur:
+            cur.execute('DELETE FROM sunday_school_ai_formation_audit WHERE resource_id IN '
+                        '(SELECT id::text FROM sunday_school_ai_formation_records WHERE idempotency_key=%s)', (key,))
+            cur.execute('DELETE FROM sunday_school_ai_formation_records WHERE idempotency_key=%s', (key,))
+            conn.commit()
 
 
 @pytest.mark.parametrize('drift', ['payload_hash', 'content_id'])
