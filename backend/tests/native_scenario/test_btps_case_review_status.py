@@ -79,6 +79,87 @@ def test_review_requires_hash_of_locked_payload(
         assert {row['action'] for row in final[2]} == {'content.reviewed', 'content.auto_retired'}
 
 
+@pytest.mark.parametrize('changed_field', ['payload', 'digest'])
+def test_review_detail_requires_content_integrity(
+    case_runtime_service, actors, isolated_rate_limits, monkeypatch, changed_field,
+):
+    client, database, _, _ = case_runtime_service
+    team, (publisher, _), _ = actors
+    _configure_env(monkeypatch, team, publisher)
+    role = 'theology_reviewer'
+    _, headers = team[role]
+    case_id = 'SYN-DETAIL-HASH-' + uuid.uuid4().hex[:10].upper()
+    payload = _synthetic_approved_case(case_id)
+    replacement = dict(payload, title='A different synthetic body after approval')
+    content_id = 'curriculum.batch10.detail-hash.' + case_id.lower()
+
+    with _inserted_case_row(database, content_id=content_id, version='1', payload=payload) as (_, version, digest):
+        path = f'{BASE}/content/{content_id}/versions/{version}'
+        review = client.post(f'{path}/reviews', headers=headers, json={
+            'reviewer_role': role, 'decision': 'approve', 'content_sha256': digest,
+            'reason_codes': REQUIRED_REVIEW_ATTESTATIONS[role],
+        })
+        assert review.status_code == 201, review.text
+        original = client.get(path, headers=headers)
+        assert original.status_code == 200, original.text
+        assert original.json()['content']['content_json'] == payload
+        assert original.json()['reviewSummary']['approvedRoles'] == [role]
+        assert len(original.json()['reviews']) == 1
+        assert original.json()['reviews'][0]['content_sha256'] == digest
+
+        def replace_content(body, stored_digest):
+            with closing(database()) as conn, conn.cursor() as cur:
+                cur.execute('UPDATE sunday_school_ai_formation_content SET content_json=%s,content_sha256=%s '
+                            'WHERE id=%s AND version=%s', (Json(body), stored_digest, content_id, version))
+                assert cur.rowcount == 1
+                conn.commit()
+
+        def snapshot():
+            with closing(database()) as conn, conn.cursor() as cur:
+                cur.execute(
+                    'SELECT pg_backend_pid(), to_jsonb(c), '
+                    '(SELECT jsonb_agg(to_jsonb(r) ORDER BY r.id) FROM sunday_school_ai_formation_content_reviews r '
+                    ' WHERE r.content_id=c.id AND r.content_version=c.version), '
+                    '(SELECT jsonb_agg(to_jsonb(a) ORDER BY a.id) FROM sunday_school_ai_formation_audit a '
+                    " WHERE a.resource_id=c.id || '@' || c.version) "
+                    'FROM sunday_school_ai_formation_content c WHERE c.id=%s AND c.version=%s',
+                    (content_id, version),
+                )
+                pid, *rows = cur.fetchone()
+                return pid, rows
+
+        new_digest = _digest(replacement)
+        assert new_digest != digest
+        if changed_field == 'payload':
+            replace_content(replacement, digest)
+        else:
+            replace_content(payload, new_digest)
+        _, before = snapshot()
+        denied = client.get(path, headers=headers)
+        pid, after = snapshot()
+        summary = denied.json().get('reviewSummary', {})
+        print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+            'label': 'review_detail_integrity_' + changed_field, 'backend_pid': pid, 'sha256': _digest(after),
+            'status': denied.status_code, 'unchanged': after == before, 'review_count': len(after[1]),
+            'approved_roles_returned': summary.get('approvedRoles'),
+        }, sort_keys=True), flush=True)
+        assert denied.status_code == 409
+        assert denied.json() == {'detail': 'Stored content payload integrity requires correction'}
+        assert pid > 0 and after == before
+
+        replace_content(replacement, new_digest)
+        revised = client.get(path, headers=headers)
+        assert revised.status_code == 200, revised.text
+        assert revised.json()['content']['content_json'] == replacement
+        assert revised.json()['reviewSummary']['approvedRoles'] == []
+        assert revised.json()['reviews'] == original.json()['reviews']
+
+        replace_content(payload, digest)
+        recovered = client.get(path, headers=headers)
+        assert recovered.status_code == 200, recovered.text
+        assert recovered.json() == original.json()
+
+
 @pytest.mark.parametrize('defect', ['missing', 'unrecognized', 'non_string'])
 def test_learner_routes_require_explicit_case_approval(
     case_runtime_service, actors, isolated_rate_limits, monkeypatch, defect

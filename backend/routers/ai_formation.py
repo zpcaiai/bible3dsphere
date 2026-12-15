@@ -1160,6 +1160,8 @@ def content_version_detail(content_id: str, version: str, request: Request) -> d
             content = cur.fetchone()
             if not content:
                 raise HTTPException(status_code=404, detail="Content version not found")
+            if sha256_text(canonical_json(content["content_json"])) != content["content_sha256"]:
+                raise HTTPException(status_code=409, detail="Stored content payload integrity requires correction")
             if _review_has_event_seq(cur):
                 cur.execute(
                     "SELECT id,reviewer_email,reviewer_role,decision,content_sha256,reason_codes_json,note,created_at,event_seq "
