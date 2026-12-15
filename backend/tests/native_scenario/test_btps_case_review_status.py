@@ -60,13 +60,14 @@ def test_learner_routes_require_explicit_case_approval(
                 conn.commit()
 
             responses = [
+                client.get(f'{BASE}/content?batch_id=10', headers=headers),
                 client.get(f'{BASE}/scenarios', headers=headers),
                 client.post(f'{BASE}/scenarios/sessions', headers=headers,
                             json={'scenario_id': scenario, 'idempotency_key': rejected_key, 'retention_days': 7}),
                 client.post(f'{BASE}/scenarios/sessions/{session}/choices', headers=headers,
                             json={'choice': 'observe', 'expected_revision': 1}),
             ]
-            assert [response.status_code for response in responses] == [409, 409, 409]
+            assert [response.status_code for response in responses] == [409, 409, 409, 409]
             assert all(response.json() == {'detail': UNAVAILABLE} for response in responses)
             pid, after = snapshot()
             assert pid > 0 and after == before
@@ -147,3 +148,51 @@ def test_ineligible_case_cannot_commit_publication(
         assert response.status_code == 409, response.text
         assert response.json() == {'detail': 'Practice case is not eligible for learner publication'}
         assert pid > 0 and unchanged
+
+
+def test_content_respects_case_role_audience(
+    case_runtime_service, actors, isolated_rate_limits, monkeypatch
+):
+    client, database, _, _ = case_runtime_service
+    team, (publisher, _), learners = actors
+    _configure_env(monkeypatch, team, publisher)
+    case_id = 'SYN-AUDIENCE-' + uuid.uuid4().hex[:10].upper()
+    scenario = case_id.lower()
+    content_id = 'curriculum.batch10.case.' + scenario
+    support_id = 'curriculum.batch10.support.' + scenario
+    payload = _synthetic_approved_case(case_id, audience=['learner'])
+
+    with (
+        _inserted_case_row(database, content_id=content_id, version='1', payload=payload,
+                           review_status='approved', published=True),
+        _inserted_case_row(database, content_id=support_id, version='1', content_kind='support',
+                           payload={'title': 'Synthetic learner support'}, review_status='approved', published=True),
+    ):
+        seen = {}
+        for role in ('adult_learner', 'adult_parent'):
+            _, headers, _ = learners[role]
+            content = client.get(f'{BASE}/content?batch_id=10', headers=headers)
+            scenarios = client.get(f'{BASE}/scenarios', headers=headers)
+            assert [content.status_code, scenarios.status_code] == [200, 200]
+            content_rows = {row['id']: row for row in content.json()['content']}
+            assert support_id in content_rows
+            seen[role] = (content_id in content_rows, scenario in {row['id'] for row in scenarios.json()['scenarios']})
+            if role == 'adult_learner':
+                assert content_rows[content_id]['content_json'] == payload
+
+        with closing(database()) as conn, conn.cursor() as cur:
+            cur.execute(
+                'SELECT pg_backend_pid(),content_sha256 FROM sunday_school_ai_formation_content '
+                'WHERE id=%s AND version=%s', (content_id, '1'),
+            )
+            pid, digest = cur.fetchone()
+        assert pid > 0 and digest == _digest(payload)
+        print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+            'label': 'content_role_audience',
+            'backend_pid': pid,
+            'sha256': digest,
+            'adult_learner': seen['adult_learner'],
+            'adult_parent': seen['adult_parent'],
+        }, sort_keys=True), flush=True)
+        assert seen['adult_learner'] == (True, True)
+        assert seen['adult_parent'] == (False, False)

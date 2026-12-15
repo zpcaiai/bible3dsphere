@@ -617,8 +617,19 @@ def approved_content(
                     raise HTTPException(status_code=409, detail="Published content age metadata requires correction")
                 if row["content_sha256"] != sha256_text(canonical_json(row["content_json"])):
                     raise HTTPException(status_code=409, detail="Published content payload integrity requires correction")
-                if stored_age_band in age_bands:
-                    items.append(row)
+                if row["batch_id"] == "10" and row["content_kind"] in _PRACTICE_CASE_KINDS:
+                    source = row["content_json"]
+                    project_practice_case_contract(
+                        source,
+                        content_id=row["id"],
+                        content_version=row["version"],
+                        content_sha256=row["content_sha256"],
+                    )
+                    if not _practice_case_visible_to(source, age_bands, context):
+                        continue
+                elif stored_age_band not in age_bands:
+                    continue
+                items.append(row)
         return {"ok": True, "content": items, "contextRequired": False, "ageBand": stored_age_band}
     except Exception:
         conn.rollback()
@@ -648,6 +659,7 @@ _CASE_AUTHORITIES = {
 }
 _CASE_LEARNING_LEVELS = {"L1", "L2", "L3", "L4", "L5", "L6", "L7"}
 _CASE_VARIANTS = {"A", "B", "C"}
+_PRACTICE_CASE_KINDS = {"cases", "practice-case"}
 _SCENARIO_UNAVAILABLE = "Scenario is no longer available for this learner"
 
 
@@ -798,6 +810,14 @@ def project_practice_case_contract(
     }
 
 
+def _practice_case_visible_to(source: dict[str, Any], age_bands: list[str], context: dict[str, str]) -> bool:
+    age_band = context["age_band"]
+    if age_band not in age_bands:
+        return False
+    audiences = {_SCENARIO_AUDIENCE[age_band], context.get("role", "learner")}
+    return "audience" not in source or not audiences.isdisjoint(source["audience"])
+
+
 def _approved_scenarios(cur, context: dict[str, str]) -> list[dict[str, Any]]:
     cur.execute(
         "SELECT id,content_kind,version,content_sha256,content_json,age_bands_json,source_provenance_json "
@@ -818,7 +838,7 @@ def _approved_scenarios(cur, context: dict[str, str]) -> list[dict[str, Any]]:
         ):
             raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
         source = row["content_json"]
-        if row["content_kind"] in {"cases", "practice-case"}:
+        if row["content_kind"] in _PRACTICE_CASE_KINDS:
             if row["content_sha256"] != sha256_text(canonical_json(source)):
                 raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
             projected = project_practice_case_contract(
@@ -828,12 +848,7 @@ def _approved_scenarios(cur, context: dict[str, str]) -> list[dict[str, Any]]:
                 content_sha256=row["content_sha256"],
                 allow_draft_source=False,
             )
-            case_audiences = (
-                set(source["audience"])
-                if isinstance(source, dict) and "audience" in source
-                else {_SCENARIO_AUDIENCE[age] for age in age_bands}
-            )
-            if context["age_band"] in age_bands and audiences.intersection(case_audiences):
+            if _practice_case_visible_to(source, age_bands, context):
                 results.append(projected)
             continue
         if not isinstance(source, dict) or not isinstance(source.get("scenarios"), list):
@@ -1395,7 +1410,7 @@ def publish_content(content_id: str, version: str, body: ContentPublicationReque
                 or publisher["email"].strip().casefold() == str(content["created_by"]).strip().casefold()
             ):
                 raise HTTPException(status_code=409, detail="Publisher must be separate from author and reviewers")
-            if content["batch_id"] == "10" and content["content_kind"] in {"cases", "practice-case"}:
+            if content["batch_id"] == "10" and content["content_kind"] in _PRACTICE_CASE_KINDS:
                 try:
                     project_practice_case_contract(
                         content["content_json"],
