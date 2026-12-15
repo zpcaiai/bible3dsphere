@@ -269,6 +269,7 @@ def check(receipt, root):
             if not isinstance(artifacts, list) or not artifacts:
                 problems.append(gate_id + ':ARTIFACTS_REQUIRED')
                 continue
+            has_verified_payload = False
             for artifact in artifacts:
                 references += 1
                 if references > MAX_ARTIFACT_REFERENCES:
@@ -286,14 +287,18 @@ def check(receipt, root):
                         observed[path] = (count, digest, identity)
                         size += count
                     count, digest, _ = observed[path]
-                    require(digest == artifact['sha256'], gate_id + ':ARTIFACT_DIGEST_MISMATCH')
-                    if 'byte_count' in artifact:
-                        require(type(artifact['byte_count']) is int and artifact['byte_count'] == count,
-                                gate_id + ':ARTIFACT_BYTE_COUNT_MISMATCH')
+                    digest_matches = digest == artifact['sha256']
+                    size_matches = ('byte_count' not in artifact
+                                    or (type(artifact['byte_count']) is int and artifact['byte_count'] == count))
+                    require(digest_matches, gate_id + ':ARTIFACT_DIGEST_MISMATCH')
+                    require(size_matches, gate_id + ':ARTIFACT_BYTE_COUNT_MISMATCH')
+                    if count > 0 and digest_matches and size_matches:
+                        has_verified_payload = True
                 except (OSError, ValueError):
                     problems.append(gate_id + ':ARTIFACT_UNREADABLE_OR_UNSAFE')
             if references > MAX_ARTIFACT_REFERENCES:
                 break
+            require(has_verified_payload, gate_id + ':NONEMPTY_VERIFIED_ARTIFACT_REQUIRED')
         for path, (_, _, expected_identity) in observed.items():
             try:
                 fd = _open_artifact(root_fd, path)
