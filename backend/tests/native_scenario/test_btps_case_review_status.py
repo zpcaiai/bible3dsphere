@@ -318,3 +318,65 @@ def test_unbound_existing_case_session_can_only_exit_safely(practice_session):
     assert pid > 0 and before == after
     stopped = client.post(path, headers=headers, json={'choice': 'safety_interrupt', 'expected_revision': 1})
     assert stopped.status_code == 200 and stopped.json()['session']['status'] == 'paused'
+
+
+@pytest.mark.parametrize('transition', ['complete', 'resume'])
+def test_generic_transition_cannot_change_bound_case_session(practice_session, transition):
+    client, database, headers, _, _, _, _, session = practice_session
+    sid = session['id']
+    choices = f'{BASE}/scenarios/sessions/{sid}/choices'
+    revision = 1
+    if transition == 'resume':
+        interrupted = client.post(
+            choices, headers=headers, json={'choice': 'safety_interrupt', 'expected_revision': revision},
+        )
+        assert interrupted.status_code == 200, interrupted.text
+        state = interrupted.json()['session']
+        assert state['status'] == 'paused' and state['payload_json']['status'] == 'safety_interrupted'
+        revision = state['revision']
+
+    _, before = _bound_session_image(database, sid)
+    response = client.post(f'{BASE}/records/{sid}/transition', headers=headers,
+                           json={'transition': transition, 'expected_revision': revision})
+    pid, after = _bound_session_image(database, sid)
+    print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+        'label': 'bound_case_generic_' + transition, 'backend_pid': pid, 'sha256': _digest(after),
+        'unchanged': after == before, 'status': response.status_code,
+    }, sort_keys=True), flush=True)
+    assert response.status_code == 409
+    assert response.json() == {'detail': 'Bound practice case sessions must use the choices route'}
+    assert pid > 0 and before == after
+    if transition == 'complete':
+        completed = client.post(choices, headers=headers, json={'choice': 'complete', 'expected_revision': revision})
+        assert completed.status_code == 200 and completed.json()['session']['status'] == 'completed'
+    else:
+        erased = client.delete(f'{BASE}/records/{sid}', headers=headers)
+        assert erased.status_code == 200 and erased.json()['status'] == 'deleted'
+        _, (record, _) = _bound_session_image(database, sid)
+        assert record[0] == {} and record[2] == 'deleted'
+
+
+def test_generic_transition_still_supports_unbound_records(practice_session):
+    client, database, headers, _, _, _, _, session = practice_session
+    payload = {key: value for key, value in session['payload_json'].items() if key != 'practice_case_source'}
+    created = client.post(f'{BASE}/records', headers=headers, json={
+        'record_type': 'scenario_session', 'payload': payload, 'idempotency_key': 'record-' + uuid.uuid4().hex,
+    })
+    assert created.status_code == 201, created.text
+    record = created.json()['record']
+    sid = record['id']
+    try:
+        response = client.post(f'{BASE}/records/{sid}/transition', headers=headers,
+                               json={'transition': 'pause', 'expected_revision': record['revision']})
+        pid, (persisted, audits) = _bound_session_image(database, sid)
+        print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+            'label': 'generic_unbound_pause', 'backend_pid': pid, 'sha256': _digest([persisted, audits]),
+            'status': response.status_code, 'record_status': persisted[2],
+        }, sort_keys=True), flush=True)
+        assert response.status_code == 200 and response.json()['record']['status'] == 'paused'
+        assert pid > 0 and persisted[3] == record['revision'] + 1 and audits == 2
+    finally:
+        with closing(database()) as conn, conn.cursor() as cur:
+            cur.execute('DELETE FROM sunday_school_ai_formation_audit WHERE resource_id=%s', (sid,))
+            cur.execute('DELETE FROM sunday_school_ai_formation_records WHERE id=%s', (sid,))
+            conn.commit()

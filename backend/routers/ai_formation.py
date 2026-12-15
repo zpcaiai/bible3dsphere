@@ -463,7 +463,8 @@ def transition_record(record_id: uuid.UUID, body: RecordStateTransition, request
             _owner(cur, email)
             _lock_learner_context(cur, tenant_id, email, exclusive=True)
             cur.execute(
-                "SELECT status,revision FROM sunday_school_ai_formation_records "
+                "SELECT status,revision,record_type,payload_json ? 'practice_case_source' AS bound_practice_case "
+                "FROM sunday_school_ai_formation_records "
                 "WHERE id=%s AND tenant_id=%s AND email=%s AND deleted_at IS NULL FOR UPDATE",
                 (str(record_id), tenant_id, email),
             )
@@ -472,6 +473,8 @@ def transition_record(record_id: uuid.UUID, body: RecordStateTransition, request
                 raise HTTPException(status_code=404, detail="AI formation record not found")
             if current["revision"] != body.expected_revision:
                 raise HTTPException(status_code=409, detail="Record was updated by another request")
+            if current["record_type"] == RecordType.SCENARIO_SESSION and current["bound_practice_case"]:
+                raise HTTPException(status_code=409, detail="Bound practice case sessions must use the choices route")
             target = allowed.get((current["status"], body.transition))
             if not target:
                 raise HTTPException(status_code=409, detail=f"Illegal transition: {current['status']} -> {body.transition}")
