@@ -1362,7 +1362,8 @@ def publish_content(content_id: str, version: str, body: ContentPublicationReque
             if not checker or not checker(publisher["email"], cursor=cur):
                 raise HTTPException(status_code=403, detail="Current publisher permission is required")
             cur.execute(
-                "SELECT content_sha256,review_status,required_reviews_json,created_by,batch_id,content_json,source_provenance_json "
+                "SELECT content_sha256,review_status,required_reviews_json,created_by,batch_id,content_kind,"
+                "content_json,source_provenance_json "
                 "FROM sunday_school_ai_formation_content "
                 "WHERE id=%s AND version=%s FOR UPDATE NOWAIT",
                 (content_id, version),
@@ -1394,6 +1395,18 @@ def publish_content(content_id: str, version: str, body: ContentPublicationReque
                 or publisher["email"].strip().casefold() == str(content["created_by"]).strip().casefold()
             ):
                 raise HTTPException(status_code=409, detail="Publisher must be separate from author and reviewers")
+            if content["batch_id"] == "10" and content["content_kind"] in {"cases", "practice-case"}:
+                try:
+                    project_practice_case_contract(
+                        content["content_json"],
+                        content_id=content_id,
+                        content_version=version,
+                        content_sha256=actual_hash,
+                    )
+                except HTTPException as invalid:
+                    raise HTTPException(
+                        status_code=409, detail="Practice case is not eligible for learner publication",
+                    ) from invalid
             cur.execute(
                 "UPDATE sunday_school_ai_formation_content SET published_at=NOW(),retired_at=NULL,updated_at=NOW() "
                 "WHERE id=%s AND version=%s RETURNING published_at",

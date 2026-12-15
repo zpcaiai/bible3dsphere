@@ -1,4 +1,4 @@
-"""Real learner-route controls for unknown practice-case review status."""
+"""Real learner-route and publication controls for practice-case eligibility."""
 from contextlib import closing
 import json
 import uuid
@@ -6,6 +6,7 @@ import uuid
 from psycopg2.extras import Json
 import pytest
 
+from ai_formation.content_audit import REQUIRED_REVIEW_ATTESTATIONS, required_reviews
 from test_btps_case_runtime_adapter import (
     BASE, UNAVAILABLE, _configure_env, _digest, _inserted_case_row, _synthetic_approved_case,
     actors, case_runtime_service, isolated_rate_limits, scenario_service, service,
@@ -57,6 +58,7 @@ def test_learner_routes_require_explicit_case_approval(
                             'WHERE id=%s AND version=%s', (Json(submitted), _digest(submitted), row_id, version))
                 assert cur.rowcount == 1
                 conn.commit()
+
             responses = [
                 client.get(f'{BASE}/scenarios', headers=headers),
                 client.post(f'{BASE}/scenarios/sessions', headers=headers,
@@ -79,3 +81,69 @@ def test_learner_routes_require_explicit_case_approval(
                 cur.execute('DELETE FROM sunday_school_ai_formation_records '
                             'WHERE email=%s AND idempotency_key IN (%s,%s)', (email, start_key, rejected_key))
                 conn.commit()
+
+
+@pytest.mark.parametrize(('defect', 'content_kind', 'overrides'), [
+    pytest.param('unconfirmed', 'practice-case', {'review_status': 'REVIEW_IN_PROGRESS'}, id='unconfirmed'),
+    pytest.param('disabled', 'cases', {'publication_allowed': False}, id='disabled'),
+    pytest.param('invalid_projection', 'practice-case', {'options': []}, id='invalid_projection'),
+])
+def test_ineligible_case_cannot_commit_publication(
+    case_runtime_service, actors, isolated_rate_limits, monkeypatch, defect, content_kind, overrides
+):
+    client, database, _, _ = case_runtime_service
+    team, (publisher, publisher_headers), _ = actors
+    _configure_env(monkeypatch, team, publisher)
+    case_id = 'SYN-PUBLISH-' + uuid.uuid4().hex[:10].upper()
+    payload = dict(_synthetic_approved_case(case_id), **overrides)
+
+    def snapshot(row_id, version):
+        with closing(database()) as conn, conn.cursor() as cur:
+            cur.execute('SELECT pg_backend_pid()')
+            pid = cur.fetchone()[0]
+            cur.execute(
+                'SELECT review_status,content_sha256,published_at::text,retired_at::text,updated_at::text '
+                'FROM sunday_school_ai_formation_content WHERE id=%s AND version=%s',
+                (row_id, version),
+            )
+            row = cur.fetchone()
+            cur.execute(
+                "SELECT count(*) FROM sunday_school_ai_formation_audit WHERE resource_id=%s AND action='content.published'",
+                (f'{row_id}@{version}',),
+            )
+            return pid, row, cur.fetchone()[0]
+
+    with _inserted_case_row(database, content_id='curriculum.batch10.case.' + case_id.lower(),
+                            version='1', content_kind=content_kind, payload=payload) as (row_id, version, digest):
+        path = f'{BASE}/content/{row_id}/versions/{version}'
+        roles = required_reviews('10')
+        assert roles
+        for role in roles:
+            _, reviewer_headers = team[role]
+            reviewed = client.post(f'{path}/reviews', headers=reviewer_headers, json={
+                'reviewer_role': role,
+                'decision': 'approve',
+                'content_sha256': digest,
+                'reason_codes': REQUIRED_REVIEW_ATTESTATIONS[role],
+                'note': 'synthetic independent review for publication qualification',
+            })
+            assert reviewed.status_code == 201, reviewed.text
+        assert reviewed.json()['publishable'] is True
+        _, before, before_audit = snapshot(row_id, version)
+        assert before[:4] == ('approved', digest, None, None) and before_audit == 0
+
+        response = client.post(f'{path}/publish', headers=publisher_headers,
+                               json={'content_sha256': digest, 'reason_code': 'PRACTICE_CASE_PROJECTION_CHECK'})
+        pid, after, after_audit = snapshot(row_id, version)
+        unchanged = after == before and after_audit == before_audit
+        print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+            'label': 'publish_ineligible_' + defect,
+            'backend_pid': pid,
+            'sha256': _digest([after, after_audit]),
+            'unchanged': unchanged,
+            'published': after[2] is not None,
+            'publish_audit_count': after_audit,
+        }, sort_keys=True), flush=True)
+        assert response.status_code == 409, response.text
+        assert response.json() == {'detail': 'Practice case is not eligible for learner publication'}
+        assert pid > 0 and unchanged
