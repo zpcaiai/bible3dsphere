@@ -16,6 +16,7 @@ from test_btps_case_runtime_adapter import (
     BASE, UNAVAILABLE, _configure_env, _digest, _emit_postimage, _inserted_case_row, _synthetic_approved_case,
     actors, case_runtime_service, isolated_rate_limits, scenario_service, service,
 )
+from test_effective_approvals import _revoke_reviewer_authority
 
 
 @pytest.mark.parametrize(('decision', 'kind'), [
@@ -394,6 +395,103 @@ def _bound_session_image(database, session_id):
         pid, *record = cur.fetchone()
         cur.execute('SELECT count(*) FROM sunday_school_ai_formation_audit WHERE resource_id=%s', (session_id,))
         return pid, (record, cur.fetchone()[0])
+
+
+@pytest.mark.parametrize('mode', ['admin_revoked', 'user_banned', 'account_deleting', 'env_role_removed'])
+def test_current_reviewer_revocation_hides_released_case_and_fences_sessions(
+    case_runtime_service, actors, isolated_rate_limits, monkeypatch, mode,
+):
+    client, database, namespace, _ = case_runtime_service
+    team, (publisher, publisher_headers), learners = actors
+    _configure_env(monkeypatch, team, publisher)
+    email, headers, _ = learners['adult_learner']
+    case_id = 'SYN-LIVE-APPROVAL-' + uuid.uuid4().hex[:10].upper()
+    scenario_id = case_id.lower()
+    content_id = 'curriculum.batch10.case.' + scenario_id
+    content_path = f'{BASE}/content/{content_id}/versions/1'
+    open_path = f'{BASE}/scenarios/sessions'
+    started_body = {'scenario_id': scenario_id, 'idempotency_key': 'authority-start-' + uuid.uuid4().hex}
+    fresh_body = dict(started_body, idempotency_key='authority-fresh-' + uuid.uuid4().hex)
+    keys = [started_body['idempotency_key'], fresh_body['idempotency_key']]
+
+    def snapshot():
+        with closing(database()) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT pg_backend_pid(),to_jsonb(c),"
+                "ARRAY(SELECT to_jsonb(r) FROM sunday_school_ai_formation_records r "
+                "WHERE r.email=%s AND r.idempotency_key=ANY(%s) ORDER BY r.id), "
+                "ARRAY(SELECT to_jsonb(a) FROM sunday_school_ai_formation_audit a "
+                "WHERE a.resource_id=c.id || '@' || c.version OR a.resource_id IN ("
+                "SELECT s.id::text FROM sunday_school_ai_formation_records s "
+                "WHERE s.email=%s AND s.idempotency_key=ANY(%s)) ORDER BY a.id) "
+                "FROM sunday_school_ai_formation_content c WHERE c.id=%s AND c.version='1'",
+                (email, keys, email, keys, content_id),
+            )
+            pid, content, sessions, audits = cur.fetchone()
+            return pid, {'content': content, 'sessions': sessions, 'audits': audits}
+
+    with _inserted_case_row(database, content_id=content_id, version='1',
+                            payload=_synthetic_approved_case(case_id)) as (_, _, digest):
+        for role in required_reviews('10'):
+            result = client.post(f'{content_path}/reviews', headers=team[role][1], json={
+                'reviewer_role': role, 'decision': 'approve', 'content_sha256': digest,
+                'reason_codes': REQUIRED_REVIEW_ATTESTATIONS[role],
+            })
+            assert result.status_code == 201, result.text
+        released = client.post(f'{content_path}/publish', headers=publisher_headers, json={
+            'content_sha256': digest, 'reason_code': 'CASE_CURRENT_REVIEWER_AUTHORITY',
+        })
+        assert released.status_code == 200, released.text
+        listed = client.get(f'{BASE}/content?batch_id=10', headers=headers)
+        scenarios = client.get(f'{BASE}/scenarios', headers=headers)
+        assert listed.status_code == scenarios.status_code == 200
+        assert any(row['id'] == content_id for row in listed.json()['content'])
+        assert any(row['id'] == scenario_id for row in scenarios.json()['scenarios'])
+        try:
+            opened = client.post(open_path, headers=headers, json=started_body)
+            assert opened.status_code == 201, opened.text
+            session_id = opened.json()['session']['id']
+            choices = f'{open_path}/{session_id}/choices'
+            _, before = snapshot()
+            reviewer_email, _ = team['theology_reviewer']
+            with _revoke_reviewer_authority(database, namespace, monkeypatch, mode,
+                                            'theology_reviewer', reviewer_email):
+                current_content = client.get(f'{BASE}/content?batch_id=10', headers=headers)
+                current_scenarios = client.get(f'{BASE}/scenarios', headers=headers)
+                fresh = client.post(open_path, headers=headers, json=fresh_body)
+                replay = client.post(open_path, headers=headers, json=started_body)
+                progressed = client.post(choices, headers=headers, json={'choice': 'observe', 'expected_revision': 1})
+                pid, after = snapshot()
+                visible = [
+                    any(row['id'] == content_id for row in current_content.json().get('content', [])),
+                    any(row['id'] == scenario_id for row in current_scenarios.json().get('scenarios', [])),
+                ]
+                statuses = [r.status_code for r in (current_content, current_scenarios, fresh, replay, progressed)]
+                print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+                    'label': 'reviewer_loss_visibility_' + mode, 'backend_pid': pid,
+                    'visible': visible, 'statuses': statuses, 'unchanged': after == before,
+                    'before_sha256': _digest(before), 'after_sha256': _digest(after),
+                }, sort_keys=True), flush=True)
+                assert statuses == [200, 200, 404, 404, 409]
+                assert visible == [False, False]
+                assert progressed.json() == {'detail': UNAVAILABLE}
+                assert pid > 0 and after == before
+                assert after['content']['review_status'] == 'approved' and after['content']['published_at']
+                safety_exit = client.post(choices, headers=headers, json={'choice': 'skip', 'expected_revision': 1})
+                assert safety_exit.status_code == 200, safety_exit.text
+                assert safety_exit.json()['session']['revision'] == 2
+        finally:
+            with closing(database()) as conn, conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM sunday_school_ai_formation_audit WHERE resource_id IN "
+                    "(SELECT id::text FROM sunday_school_ai_formation_records WHERE email=%s AND idempotency_key=ANY(%s))",
+                    (email, keys),
+                )
+                cur.execute(
+                    "DELETE FROM sunday_school_ai_formation_records WHERE email=%s AND idempotency_key=ANY(%s)",
+                    (email, keys),
+                )
+                conn.commit()
 
 
 def _overlapping_case_publish(database, client, headers, content_id, newer_version, newer_request, publish_older):

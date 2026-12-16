@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 import hashlib
 import json
@@ -615,6 +616,7 @@ def approved_content(
                 raise HTTPException(status_code=403, detail="Requested age band does not match the saved learner context")
             cur.execute(
                 "SELECT id,batch_id,content_kind,version,content_sha256,authority_level,age_bands_json,content_json,published_at,source_provenance_json "
+                + _PUBLICATION_REVIEW_METADATA
                 + _RELEASED_PRACTICE_CASE_PEERS
                 + "FROM sunday_school_ai_formation_content c "
                 "WHERE review_status='approved' AND published_at IS NOT NULL AND retired_at IS NULL "
@@ -652,6 +654,11 @@ def approved_content(
                 elif stored_age_band not in age_bands:
                     continue
                 items.append(row)
+            current = _publication_approvals_current(cur, items)
+            items = [row for row in items if (row["id"], row["version"]) in current]
+            for row in items:
+                for field in ("required_reviews_json", "created_by", "has_review_history"):
+                    row.pop(field)
         return {"ok": True, "content": items, "contextRequired": False, "ageBand": stored_age_band}
     except Exception:
         conn.rollback()
@@ -685,6 +692,11 @@ _PRACTICE_CASE_KINDS = {"cases", "practice-case"}
 _LEGACY_SCENARIO_SEED_KIND = "scenario-runtime-scenarios.seed"
 _SCENARIO_CONTENT_KINDS = _PRACTICE_CASE_KINDS | {_LEGACY_SCENARIO_SEED_KIND}
 _SCENARIO_UNAVAILABLE = "Scenario is no longer available for this learner"
+_PUBLICATION_REVIEW_METADATA = (
+    ", c.required_reviews_json, c.created_by, EXISTS ("
+    "SELECT 1 FROM sunday_school_ai_formation_content_reviews history "
+    "WHERE history.content_id=c.id AND history.content_version=c.version) AS has_review_history "
+)
 _RELEASED_PRACTICE_CASE_PEERS = (
     ", ARRAY(SELECT peer.version FROM sunday_school_ai_formation_content peer "
     "WHERE c.batch_id='10' AND c.content_kind = ANY(%s) "
@@ -972,9 +984,12 @@ def _scenario_offers(row: dict[str, Any], age_bands: list[str]) -> list[_Scenari
     return results
 
 
-def _released_scenario_offers(cur, *, replacing: tuple[str, str, str] | None = None) -> list[_ScenarioOffer]:
+def _released_scenario_offers(
+    cur, *, replacing: tuple[str, str, str] | None = None, learner_context: dict[str, str] | None = None,
+) -> list[_ScenarioOffer]:
     cur.execute(
-        "SELECT id,content_kind,version,content_sha256,content_json,age_bands_json,source_provenance_json "
+        "SELECT id,batch_id,content_kind,version,content_sha256,content_json,age_bands_json,source_provenance_json "
+        + _PUBLICATION_REVIEW_METADATA
         + _RELEASED_PRACTICE_CASE_PEERS
         + "FROM sunday_school_ai_formation_content c "
         "WHERE batch_id='10' AND content_kind = ANY(%s) "
@@ -983,6 +998,7 @@ def _released_scenario_offers(cur, *, replacing: tuple[str, str, str] | None = N
         (sorted(_PRACTICE_CASE_KINDS), sorted(_SCENARIO_CONTENT_KINDS)),
     )
     results: list[_ScenarioOffer] = []
+    visible_rows: list[dict[str, Any]] = []
     for row in cur.fetchall():
         practice_case = row["content_kind"] in _PRACTICE_CASE_KINDS
         if replacing and row["id"] == replacing[0] and (
@@ -994,8 +1010,16 @@ def _released_scenario_offers(cur, *, replacing: tuple[str, str, str] | None = N
         age_bands = _scenario_age_bands(row)
         if practice_case and not _is_current_released_practice_case(row["version"], row["released_peer_versions"]):
             continue
-        results.extend(_scenario_offers(row, age_bands))
-    return results
+        offers = _scenario_offers(row, age_bands)
+        if learner_context is not None:
+            offers = [entry for entry in offers if _scenario_visible_to(entry[1], entry[2], learner_context)]
+            if offers:
+                visible_rows.append(row)
+        results.extend(offers)
+    if learner_context is None:
+        return results
+    current = _publication_approvals_current(cur, visible_rows)
+    return [entry for entry in results if (entry[0]["contentId"], entry[0]["contentVersion"]) in current]
 
 
 def _lock_scenario_release_ids(cur, scenario_ids: list[str], *, exclusive: bool) -> None:
@@ -1048,10 +1072,7 @@ def _require_scenario_publication_identity(
 
 
 def _approved_scenarios(cur, context: dict[str, str]) -> list[dict[str, Any]]:
-    results = [
-        item for item, age_bands, audience in _released_scenario_offers(cur)
-        if _scenario_visible_to(age_bands, audience, context)
-    ]
+    results = [item for item, _, _ in _released_scenario_offers(cur, learner_context=context)]
     if len({item["id"] for item in results}) != len(results):
         raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
     return results
@@ -1392,9 +1413,10 @@ def _validated_required_roles(stored_roles: Any) -> list[str]:
 
 
 def _effective_approvals(
-    cur: RealDictCursor, reviews: list[dict[str, Any]], required: set[str], author: Any
+    cur: RealDictCursor, reviews: list[dict[str, Any]], required: set[str], author: Any,
+    *, check_admin: Callable[..., bool] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    checker = _state.get("is_admin")
+    checker = check_admin if check_admin is not None else _state.get("is_admin")
     normalized_author = author.strip().casefold() if isinstance(author, str) else ""
     candidate_approvals: dict[str, dict[str, Any]] = {}
     for row in reviews:
@@ -1460,8 +1482,12 @@ def _latest_reviews_state(
             "ORDER BY reviewer_role,created_at DESC,id DESC",
             (content_id, version, content_sha256),
         )
+    return _latest_review_decisions(cur.fetchall())
+
+
+def _latest_review_decisions(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], set[str]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for raw in cur.fetchall():
+    for raw in rows:
         row = dict(raw)
         grouped.setdefault(str(row["reviewer_role"]), []).append(row)
     latest: list[dict[str, Any]] = []
@@ -1485,6 +1511,56 @@ def _latest_reviews_state(
             else:
                 latest.append(top)
     return latest, ambiguous_roles
+
+
+def _publication_approvals_current(cur, rows: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    # Releases without a review ledger retain the pre-governance import behavior.
+    allowed = {(row["id"], row["version"]) for row in rows if not row["has_review_history"]}
+    governed = [row for row in rows if row["has_review_history"]]
+    if not governed:
+        return allowed
+
+    sequence = "r.event_seq" if _review_has_event_seq(cur) else "NULL::bigint AS event_seq"
+    cur.execute(
+        "SELECT r.content_id,r.content_version,r.id,r.reviewer_role,r.reviewer_email,r.decision,"
+        "r.created_at,r.reason_codes_json," + sequence + " "
+        "FROM unnest(%s::text[],%s::text[],%s::text[]) AS target(content_id,version,digest) "
+        "JOIN sunday_school_ai_formation_content_reviews r ON r.content_id=target.content_id "
+        "AND r.content_version=target.version AND r.content_sha256=target.digest "
+        "ORDER BY r.content_id,r.content_version,r.reviewer_role,event_seq DESC NULLS LAST,r.created_at DESC,r.id DESC",
+        ([row["id"] for row in governed], [row["version"] for row in governed], [row["content_sha256"] for row in governed]),
+    )
+    reviews_by_version: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for review in cur.fetchall():
+        key = (review["content_id"], review["content_version"])
+        reviews_by_version.setdefault(key, []).append(review)
+
+    authority_by_email: dict[str, bool] = {}
+    checker = _state.get("is_admin")
+
+    def current_admin(email: str, *, cursor: RealDictCursor) -> bool:
+        if email not in authority_by_email:
+            try:
+                authority_by_email[email] = bool(checker and checker(email, cursor=cursor))
+            except LockNotAvailable as conflict:
+                raise HTTPException(status_code=409, detail="Reviewer authority is being changed") from conflict
+        return authority_by_email[email]
+
+    for row in governed:
+        key = (row["id"], row["version"])
+        try:
+            required = set(_validated_required_roles(row["required_reviews_json"]))
+        except HTTPException:
+            continue
+        if not set(required_reviews(row["batch_id"])).issubset(required):
+            continue
+        latest, ambiguous = _latest_review_decisions(reviews_by_version.get(key, []))
+        if ambiguous or any(review["decision"] in {"reject", "request_changes"} for review in latest):
+            continue
+        approvals = _effective_approvals(cur, latest, required, row["created_by"], check_admin=current_admin)
+        if required.issubset(approvals):
+            allowed.add(key)
+    return allowed
 
 
 def _latest_reviews(cur, content_id: str, version: str, content_sha256: str) -> list[dict[str, Any]]:
