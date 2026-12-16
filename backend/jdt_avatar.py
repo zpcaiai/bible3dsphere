@@ -1,4 +1,4 @@
-"""Reviewed Xiaodi assets and server-only LiveSpeak authentication.
+"""Reviewed Ling’er assets and server-only LiveSpeak authentication.
 
 raw_stream presents the same generated audio; it never asks the avatar to write
 or synthesize another answer. Configuration is not provider runtime acceptance.
@@ -12,6 +12,7 @@ from fastapi import HTTPException
 
 from digital_human.assets import validated_characters
 from jdt_speech import profile_digest, voice_profile, voice_ready
+from jdt_voice_profiles import VoiceGender
 from jdt_tools import public_https_url
 
 ORIGIN = 'https://metaperson.avatarsdk.com'
@@ -23,10 +24,11 @@ def _configured_secret(value):
     return text if text and not text.startswith(('your_', 'placeholder')) else ''
 
 
-def runtime_config(environ=None):
+def runtime_config(environ=None, *, gender: VoiceGender | None = None):
     """Return public, fail-closed configuration; no credentials or bearer token."""
     env = os.environ if environ is None else environ
-    expected_digest = profile_digest(environ=environ)
+    profile = voice_profile(environ=environ, gender=gender)
+    expected_digest = profile_digest(profile=profile)
     result = {'configured': False, 'state': 'NOT_CONFIGURED',
               'mode': 'raw_stream', 'runtimeVerified': False,
               'lipSyncKind': 'PROVIDER_AUDIO_DRIVEN', 'phonemeVisemes': False,
@@ -34,7 +36,7 @@ def runtime_config(environ=None):
     client_id = _configured_secret(env.get('DIGITAL_HUMAN_METAPERSON_CLIENT_ID', ''))
     secret = _configured_secret(env.get('DIGITAL_HUMAN_METAPERSON_CLIENT_SECRET', ''))
     embed = (env.get('DIGITAL_HUMAN_LIVESPEAK_EMBED_URL') or '').strip()
-    if not client_id or not secret or not embed or not voice_ready(environ=environ):
+    if not client_id or not secret or not embed or not voice_ready(environ=environ, profile=profile):
         return result
     try:
         parsed = urlsplit(embed)
@@ -52,7 +54,6 @@ def runtime_config(environ=None):
         asset = validated_characters(manifest).get('jdt')
         if not asset or asset.get('visemeBlendshapes') is not True:
             return {**result, 'state': 'ASSET_REVIEW_REQUIRED'}
-        profile = voice_profile(environ=environ)
         if (asset['voiceProvider'] != profile['provider'] or asset['voiceId'] != profile['voiceId']
                 or asset['voiceProfileSha256'] != expected_digest):
             return {**result, 'state': 'VOICE_REVIEW_MISMATCH'}
@@ -71,17 +72,17 @@ def runtime_config(environ=None):
         return {**result, 'state': 'INVALID_ASSET_MANIFEST'}
 
 
-async def mint_token(*, expected_voice_digest, client=None, environ=None):
+async def mint_token(*, expected_voice_digest, client=None, environ=None, gender: VoiceGender | None = None):
     env = os.environ if environ is None else environ
-    config = runtime_config(environ=environ)
+    config = runtime_config(environ=environ, gender=gender)
     if not config['configured']:
-        raise HTTPException(503, '小迪口型播放服务或审核资产尚未配置')
+        raise HTTPException(503, '灵儿口型播放服务或审核资产尚未配置')
     if expected_voice_digest != config['voiceProfileSha256']:
         raise HTTPException(409, '音色配置已变化，请重新连接口型播放')
     client_id = _configured_secret(env.get('DIGITAL_HUMAN_METAPERSON_CLIENT_ID', ''))
     secret = _configured_secret(env.get('DIGITAL_HUMAN_METAPERSON_CLIENT_SECRET', ''))
     if not client_id or not secret:
-        raise HTTPException(503, '小迪口型播放服务或审核资产尚未配置')
+        raise HTTPException(503, '灵儿口型播放服务或审核资产尚未配置')
     owned = client is None
     client = client or httpx.AsyncClient(timeout=8, follow_redirects=False)
     try:
@@ -102,7 +103,7 @@ async def mint_token(*, expected_voice_digest, client=None, environ=None):
             raise ValueError('invalid temporary credential')
         return {'accessToken': token, 'expiresIn': expires, 'runtime': config}
     except (httpx.HTTPError, ValueError, TypeError, AttributeError):
-        raise HTTPException(503, '小迪口型播放认证失败，已保留文字与普通语音') from None
+        raise HTTPException(503, '灵儿口型播放认证失败，已保留文字与普通语音') from None
     finally:
         if owned:
             await client.aclose()

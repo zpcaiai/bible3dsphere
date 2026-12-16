@@ -60,3 +60,5 @@ Pull requests should include a short problem statement, a summary of changes, te
 ## Security & Configuration Tips
 
 Do not commit secrets, API keys, or local `.venv` contents. Treat generated vector indexes, cache files, and database snapshots as large artifacts: update them only when the change explicitly requires regenerated retrieval data.
+
+For release governance, follow [the project rules and independent baseline procedure](docs/agent-governance-bootstrap.md).

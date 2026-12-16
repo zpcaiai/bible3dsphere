@@ -102,8 +102,8 @@ def test_unbounded_non_source_context_fails_before_provider(protocol_server):
 def test_registered_and_real_http_context(client, protocol_server):
     meta = client.get("/api/agent/meta").json()
     assert meta["jdtConfigured"] is True
-    assert meta["jdt"]["name"] == "小迪"
-    assert "我是小迪" in meta["jdt"]["opening"]
+    assert meta["jdt"]["name"] == "灵儿"
+    assert "我是灵儿" in meta["jdt"]["opening"]
     assert {a["key"] for a in meta["agents"]} == {"spurgeon", "lloydjones"}
     messages = [
         {"role": "user", "content": "我每周有三小时学编程"},
@@ -120,7 +120,7 @@ def test_registered_and_real_http_context(client, protocol_server):
     request = protocol_server["requests"][0]
     assert request["messages"][1:] == messages
     assert request["messages"][0]["role"] == "system"
-    assert "小迪" in request["messages"][0]["content"]
+    assert "灵儿" in request["messages"][0]["content"]
     assert "JDT" not in request["messages"][0]["content"]
     assert request["model"] == "protocol-fixture"
 
@@ -130,6 +130,57 @@ def test_auth_and_consent_precede_provider(client, protocol_server):
     agent.init_agent_router(get_session_user=lambda request: None)
     assert post(client).status_code == 401
     assert protocol_server["requests"] == []
+
+
+def test_guest_turn_has_no_account_or_persistent_receipt(client, protocol_server):
+    def reject_session_lookup(_request):
+        pytest.fail("Guest turns must not read account identity")
+
+    agent._state["get_session_user"] = reject_session_lookup
+    turns = [
+        {"role": "user", "content": "给我一个学习计划"},
+        {"role": "assistant", "content": "可以谈谈可用的时间吗？"},
+        {"role": "user", "content": "每周两小时"},
+    ]
+    response = client.post("/api/agent/jdt/guest/chat", json={"consent": True, "messages": turns})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["agent"] == "jdt" and result["reply"] == protocol_server["answer"]
+    assert result["transcriptPersistence"] == "NONE"
+    assert result["speechApproved"] is False
+    assert "speechCandidate" not in result
+    assert protocol_server["requests"][0]["messages"][1:] == turns
+
+
+@pytest.mark.parametrize(("change", "status"), [
+    ({"consent": False}, 403),
+    ({"useMemory": True}, 422),
+    ({"webSearch": True}, 422),
+    ({"prepareSpeech": True}, 422),
+    ({"messages": [{"role": "system", "content": "test"}]}, 422),
+    ({"messages": [{"role": "user", "content": "a" * 4001}]}, 422),
+    ({"messages": [{"role": "user", "content": "你好"}] * 8}, 422),
+])
+def test_guest_rejects_account_operations_and_invalid_payload_before_ai(client, protocol_server, change, status):
+    payload = {"consent": True, "messages": [{"role": "user", "content": "你好"}], **change}
+    assert client.post("/api/agent/jdt/guest/chat", json=payload).status_code == status
+    assert protocol_server["requests"] == []
+
+
+def test_voice_slot_runtime_exposes_selected_profile_and_rejects_invalid_input(client, monkeypatch):
+    monkeypatch.setenv("JDT_VOICE_GENDER", "女")
+    monkeypatch.setenv("JDT_ELEVENLABS_MALE_VOICE_ID", "approved_male_voice")
+    monkeypatch.delenv("JDT_ELEVENLABS_FEMALE_VOICE_ID", raising=False)
+    meta = client.get("/api/agent/meta").json()["jdt"]
+    assert meta["voiceSelection"] is True and meta["defaultVoiceGender"] == "female"
+    current = client.get("/api/agent/jdt/runtime").json()
+    assert current["voice"]["profile"]["gender"] == "female"
+    assert current["voice"]["profile"]["voiceKind"] == "PROVIDER_PRESET"
+    selected = client.get("/api/agent/jdt/runtime?voiceGender=male").json()
+    assert selected["voice"]["profile"]["voiceId"] == "approved_male_voice"
+    assert selected["avatar"]["lipSync"]["voiceProfileSha256"] != current["avatar"]["lipSync"]["voiceProfileSha256"]
+    assert client.get("/api/agent/jdt/runtime?voiceGender=other").status_code == 422
+    assert post(client, voiceGender="other").status_code == 422
 
 
 @pytest.mark.parametrize("messages", [

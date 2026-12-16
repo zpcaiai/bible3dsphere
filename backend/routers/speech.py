@@ -74,11 +74,17 @@ def _deepgram_key() -> str:
 
 
 def _extract_transcript(data: dict) -> tuple[str, str]:
-    channel = (data.get("results") or {}).get("channels", [{}])[0] or {}
-    alternative = (channel.get("alternatives") or [{}])[0] or {}
-    transcript = str(alternative.get("transcript") or "").strip()
-    detected_language = str(channel.get("detected_language") or "").strip()
-    return transcript, detected_language
+    try:
+        channel = data["results"]["channels"][0]
+        transcript = channel["alternatives"][0]["transcript"]
+    except (KeyError, IndexError, TypeError):
+        raise ValueError("Invalid transcription response structure") from None
+    detected_language = channel.get("detected_language")
+    if not isinstance(transcript, str) or (
+        detected_language is not None and not isinstance(detected_language, str)
+    ):
+        raise ValueError("Invalid transcription response fields")
+    return transcript.strip(), (detected_language or "").strip()
 
 
 @router.post("/transcribe")
@@ -138,18 +144,18 @@ async def transcribe_audio_bytes(
                 content=audio,
             )
     except httpx.RequestError as exc:
-        logger.warning("[speech] deepgram request failed: %s", exc)
-        raise HTTPException(status_code=502, detail="Speech transcription failed") from exc
+        logger.warning("[speech] deepgram request failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Speech transcription failed") from None
 
     if response.status_code >= 400:
-        logger.warning("[speech] deepgram returned status=%s body=%s", response.status_code, response.text[:200])
+        logger.warning("[speech] deepgram returned status=%s", response.status_code)
         raise HTTPException(status_code=502, detail="Speech transcription failed")
 
     try:
         transcript, detected_language = _extract_transcript(response.json())
-    except Exception as exc:
-        logger.warning("[speech] deepgram response parse failed: %s", exc)
-        raise HTTPException(status_code=502, detail="Speech transcription failed") from exc
+    except ValueError as exc:
+        logger.warning("[speech] deepgram response parse failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Speech transcription failed") from None
 
     return {
         "ok": True,

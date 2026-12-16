@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -7,6 +10,14 @@ from fastapi.testclient import TestClient
 from routers import speech
 
 pytestmark = pytest.mark.no_db
+
+
+@pytest.fixture(autouse=True)
+def isolate_deepgram_credentials(monkeypatch):
+    monkeypatch.delenv("DEEPGRAM_API_KEY", raising=False)
+    monkeypatch.delenv("VITE_DEEPGRAM_API_KEY", raising=False)
+    # Settings cache the import-time credential before individual tests run.
+    monkeypatch.setattr(speech, "settings", replace(speech.settings, deepgram_api_key=""))
 
 
 def _client() -> TestClient:
@@ -159,3 +170,75 @@ def test_transcribe_without_supported_language_uses_detection(monkeypatch):
     assert calls[0]["detect_language"] == "true"
     assert "language" not in calls[0]
     assert "keyterm" not in calls[0]
+
+
+@pytest.fixture
+def deepgram_test_transport(monkeypatch):
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "test-only-provider-key")
+    async_client = httpx.AsyncClient
+
+    def install(handler):
+        transport = httpx.MockTransport(handler)
+        monkeypatch.setattr(speech.httpx, "AsyncClient", lambda **options: async_client(transport=transport, **options))
+
+    return install
+
+
+@pytest.mark.parametrize(
+    ("failure", "diagnostic"),
+    [
+        ("transport", "ReadTimeout"),
+        ("http", "status=401"),
+        ("json", "JSONDecodeError"),
+        ("transcript", "ValueError"),
+        ("language", "ValueError"),
+    ],
+)
+def test_transcribe_returns_generic_error_without_logging_provider_content(
+    deepgram_test_transport, caplog, failure, diagnostic
+):
+    marker = "synthetic-private-provider-content"
+
+    def respond(request):
+        if failure == "transport":
+            raise httpx.ReadTimeout(marker, request=request)
+        if failure == "http":
+            return httpx.Response(401, json={"error": marker})
+        if failure == "json":
+            return httpx.Response(200, text=marker)
+
+        channel = {"detected_language": "zh", "alternatives": [{"transcript": "试听文字"}]}
+        if failure == "transcript":
+            channel["alternatives"][0]["transcript"] = {"unexpected": marker}
+        else:
+            channel["detected_language"] = {"unexpected": marker}
+        return httpx.Response(200, json={"results": {"channels": [channel]}})
+
+    deepgram_test_transport(respond)
+    response = _client().post(
+        "/api/speech/transcribe",
+        files={"file": ("voice.webm", b"test-audio", "audio/webm")},
+    )
+
+    assert response.status_code == 502
+    assert response.json() == {"detail": "Speech transcription failed"}
+    assert marker not in caplog.text
+    assert diagnostic in caplog.text
+
+
+def test_transcribe_preserves_valid_empty_transcript(deepgram_test_transport):
+    deepgram_test_transport(lambda request: httpx.Response(
+        200, json={"results": {"channels": [{"alternatives": [{"transcript": ""}]}]}}
+    ))
+    response = _client().post(
+        "/api/speech/transcribe",
+        files={"file": ("silence.webm", b"test-audio", "audio/webm")},
+        data={"language": "en-US"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "ok": True,
+        "transcript": "",
+        "detected_language": "en-US",
+        "provider": "deepgram",
+    }

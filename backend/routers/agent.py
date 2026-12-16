@@ -21,7 +21,8 @@ import jdt_avatar
 from core.deps import acquire_conn, release_conn
 from jdt_database import DedicatedJdtConnections, memory_store
 from jdt_tools import TOOLS, execute_tool
-from jdt_speech import issue_receipt, synthesize_private, voice_profile, voice_ready
+from jdt_speech import display_voice_profile, issue_receipt, synthesize_private, voice_profile, voice_ready
+from jdt_voice_profiles import VoiceGender, default_voice_gender
 
 try:
     from backend.core.config import settings as _settings
@@ -103,7 +104,7 @@ def _user(request):
 def _store():
     store = _state.get("memory_store")
     if store is None:
-        raise HTTPException(503, "小迪服务尚未初始化")
+        raise HTTPException(503, "灵儿服务尚未初始化")
     return store
 
 
@@ -164,6 +165,7 @@ class ChatBody(BaseModel):
     searchQuery: str = Field(default="", max_length=200)
     searchConsent: StrictBool = False
     prepareSpeech: StrictBool = False
+    voiceGender: VoiceGender | None = None
 
     @model_validator(mode="after")
     def validate_content_bounds(self):
@@ -174,10 +176,22 @@ class ChatBody(BaseModel):
         return self
 
 
+class GuestChatBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    consent: StrictBool = False
+    messages: List[Msg] = Field(min_length=1, max_length=7)
+
+    @model_validator(mode="after")
+    def validate_content_bounds(self):
+        if any(m.role == "user" and len(m.content) > 4000 for m in self.messages):
+            raise ValueError("消息超出长度限制")
+        return self
+
+
 @router.get("/meta")
 def get_meta() -> dict:
     return {"ok": True, "configured": _configured(), "jdtConfigured": jdt.configured(),
-            "jdt": {"key": "jdt", **jdt.PROFILE},
+            "jdt": {"key": "jdt", **jdt.PROFILE, "voiceSelection": True, "defaultVoiceGender": default_voice_gender()},
             "agents": [{"key": k, "name": v["name"], "role": v["role"], "icon": v["icon"],
                         "color": v["color"], "opening": v["opening"]} for k, v in AGENTS.items() if k != "jdt"]}
 
@@ -206,6 +220,7 @@ class PlaybackBody(BaseModel):
     text: str = Field(min_length=1, max_length=5000)
     privatePlaybackConfirmed: StrictBool = False
     withTiming: StrictBool = False
+    voiceGender: VoiceGender | None = None
 
 
 class AudioConsentBody(BaseModel):
@@ -217,10 +232,11 @@ class AvatarConsentBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     avatarConsent: StrictBool = False
     voiceProfileSha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    voiceGender: VoiceGender | None = None
 
 
 @router.get("/jdt/runtime")
-def jdt_runtime(request: Request) -> dict:
+def jdt_runtime(request: Request, voiceGender: VoiceGender | None = None) -> dict:
     import os
     user = _user(request)
     database_ready = False
@@ -230,15 +246,16 @@ def jdt_runtime(request: Request) -> dict:
             database_ready = all(cur.fetchone())
     except HTTPException:
         database_ready = False
+    profile = voice_profile(gender=voiceGender)
     return {"databaseReady": database_ready,
-            "voice": {"configured": voice_ready(), "profile": voice_profile(), "runtimeVerified": False,
+            "voice": {"configured": voice_ready(profile=profile), "profile": display_voice_profile(profile=profile), "runtimeVerified": False,
                       "timingKind": "PROVIDER_CHARACTER_ALIGNMENT", "phonemeVisemes": False,
                       "reviewPolicy": "EXACT_ANSWER_PRIVATE_CONFIRMATION_OR_INDEPENDENT_REVIEW"},
             "speechInput": {"uploadConfigured": _configured_secret(getattr(_settings, "deepgram_api_key", "")), "runtimeVerified": False},
             "livekit": {"configured": _livekit_ready(), "runtimeVerified": False, "turnPolicy": "HALF_DUPLEX"},
             "search": {"configured": _configured_secret(os.getenv('TAVILY_API_KEY')), "runtimeVerified": False},
             "avatar": {"mode": "ORIGINAL_GLB_PREVIEW", "reviewState": "PREVIEW_ONLY",
-                       "lipSync": jdt_avatar.runtime_config(),
+                       "lipSync": jdt_avatar.runtime_config(gender=voiceGender),
                        "metaPersonConfigured": bool(_configured_secret(os.getenv('DIGITAL_HUMAN_METAPERSON_CLIENT_ID')) and _configured_secret(os.getenv('DIGITAL_HUMAN_METAPERSON_CLIENT_SECRET')) and _configured_secret(os.getenv('DIGITAL_HUMAN_LIVESPEAK_EMBED_URL')))}}
 
 
@@ -248,7 +265,7 @@ async def jdt_avatar_token(request: Request, body: AvatarConsentBody) -> Respons
     _user(request)
     if not body.avatarConsent:
         raise HTTPException(403, "请先同意将本条语音发送给口型播放服务")
-    payload = await jdt_avatar.mint_token(expected_voice_digest=body.voiceProfileSha256)
+    payload = await jdt_avatar.mint_token(expected_voice_digest=body.voiceProfileSha256, gender=body.voiceGender)
     return JSONResponse(payload, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
@@ -256,7 +273,7 @@ async def jdt_avatar_token(request: Request, body: AvatarConsentBody) -> Respons
 @limiter.limit("12/minute")
 async def jdt_speak(request: Request, body: PlaybackBody) -> Response:
     audio = await synthesize_private(_store(), _user(request), token=body.token, text=body.text,
-                                     confirmed=body.privatePlaybackConfirmed, with_timing=body.withTiming)
+                                     confirmed=body.privatePlaybackConfirmed, with_timing=body.withTiming, gender=body.voiceGender)
     if body.withTiming:
         return JSONResponse(audio, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
     return Response(audio, media_type="audio/mpeg", headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
@@ -320,6 +337,15 @@ def jdt_tool_execute(request: Request, body: JdtToolBody) -> dict:
     return execute_tool(_store(), _user(request), body.tool, body.arguments, search_consent=body.searchConsent)
 
 
+@router.post("/jdt/guest/chat")
+@limiter.limit("12/minute")
+@limiter.limit("60/minute", key_func=lambda: "linger-guest-chat")
+def jdt_guest_chat(request: Request, body: GuestChatBody) -> dict:
+    if not body.consent:
+        raise HTTPException(403, "请先同意将本轮对话发送给 AI 服务处理")
+    return jdt.respond([m.model_dump() for m in body.messages])
+
+
 @router.post("/chat")
 @limiter.limit("12/minute")
 def chat(request: Request, body: ChatBody) -> dict:
@@ -353,7 +379,10 @@ def chat(request: Request, body: ChatBody) -> dict:
                         searchState=(search or {}).get("state", "NOT_REQUESTED"))
         if body.prepareSpeech and response["state"] == "DRAFT":
             try:
-                response["speechCandidate"] = issue_receipt(_store(), user, "\n".join(m["content"] for m in messages if m["role"] == "user"), response["reply"])
+                response["speechCandidate"] = issue_receipt(
+                    _store(), user, "\n".join(m["content"] for m in messages if m["role"] == "user"),
+                    response["reply"], gender=body.voiceGender,
+                )
             except HTTPException as exc:
                 if exc.status_code != 503:
                     raise

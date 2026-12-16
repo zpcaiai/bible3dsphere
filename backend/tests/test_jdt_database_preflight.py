@@ -138,6 +138,21 @@ def test_real_login_binding_is_exact_and_does_not_attest_hf_location(ordinary_lo
     assert expected['role'] not in output and expected['schema'] not in output
 
 
+def test_preflight_does_not_hide_runtime_rejected_startup_options(ordinary_login):
+    from scripts.xiaodi_runtime_probe import inspect_runtime
+
+    dsn, expected = ordinary_login
+    invalid = make_dsn(dsn, options='-c xiaodi_unknown_startup_parameter=1')
+    # Both paths must exercise the caller's actual libpq startup options. The
+    # preflight must not replace rejected options with its own readonly setting.
+    runtime = inspect_runtime({'JDT_DATABASE_URL': invalid})
+    assert runtime['state'] == 'DATABASE_CHECK_FAILED'
+    report = check_database(invalid, expected_binding=expected, require_binding=True)
+    assert report['ready'] is False
+    assert report['state'] == 'DATABASE_CHECK_FAILED'
+    assert 'task-owned-password-canary' not in json.dumps(report)
+
+
 @pytest.mark.parametrize('field,value', [
     ('host', 'binding-canary.invalid'), ('port', 1),
     ('database', 'binding_canary_database'), ('schema', 'binding_canary_schema'),
