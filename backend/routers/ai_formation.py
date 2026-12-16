@@ -716,19 +716,29 @@ def _is_current_released_practice_case(version: str, released_peer_versions: lis
     return all(current > _practice_case_version_key(peer) for peer in released_peer_versions)
 
 
-def _require_practice_case_publication_head(cur, content_id: str, version: str) -> None:
+def _lock_practice_case_release(cur, content_id: str, *, exclusive: bool) -> None:
+    lock_function = (
+        "pg_catalog.pg_try_advisory_xact_lock" if exclusive else "pg_catalog.pg_try_advisory_xact_lock_shared"
+    )
     cur.execute(
         "SELECT pg_catalog.current_setting('transaction_isolation') AS isolation, "
-        "pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended("
+        + lock_function
+        + "(pg_catalog.hashtextextended("
         "pg_catalog.jsonb_build_array('btps:practice-case-publication:v1', "
         "'sunday_school_ai_formation_content'::regclass::oid, %s::text)::text, 0)) AS acquired",
         (content_id,),
     )
     lock = cur.fetchone()
     if lock["isolation"] != "read committed":
-        raise HTTPException(status_code=409, detail="Practice case publication requires READ COMMITTED isolation")
+        detail = "Practice case publication requires READ COMMITTED isolation" if exclusive else _SCENARIO_UNAVAILABLE
+        raise HTTPException(status_code=409, detail=detail)
     if not lock["acquired"]:
-        raise HTTPException(status_code=409, detail="Practice case publication is being changed")
+        detail = "Practice case publication is being changed" if exclusive else _SCENARIO_UNAVAILABLE
+        raise HTTPException(status_code=409, detail=detail)
+
+
+def _require_practice_case_publication_head(cur, content_id: str, version: str) -> None:
+    _lock_practice_case_release(cur, content_id, exclusive=True)
     # READ COMMITTED gives this statement a fresh snapshot after the asset lock is held.
     cur.execute(
         "SELECT c.version "
@@ -965,6 +975,8 @@ def _practice_case_source(scenario: dict[str, Any]) -> dict[str, str] | None:
 def _lock_scenario_publication(cur, scenario: dict[str, Any]) -> datetime:
     practice_case = "caseContract" in scenario
     content_kinds = sorted(_PRACTICE_CASE_KINDS) if practice_case else [_LEGACY_SCENARIO_SEED_KIND]
+    if practice_case:
+        _lock_practice_case_release(cur, scenario["contentId"], exclusive=False)
     try:
         cur.execute(
             "SELECT published_at,content_json,version "

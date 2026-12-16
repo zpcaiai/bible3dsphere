@@ -11,8 +11,9 @@ from psycopg2.extras import Json
 import pytest
 
 from ai_formation.content_audit import REQUIRED_REVIEW_ATTESTATIONS, required_reviews
+from routers import ai_formation
 from test_btps_case_runtime_adapter import (
-    BASE, UNAVAILABLE, _configure_env, _digest, _inserted_case_row, _synthetic_approved_case,
+    BASE, UNAVAILABLE, _configure_env, _digest, _emit_postimage, _inserted_case_row, _synthetic_approved_case,
     actors, case_runtime_service, isolated_rate_limits, scenario_service, service,
 )
 
@@ -396,6 +397,12 @@ def _bound_session_image(database, session_id):
 
 
 def _overlapping_case_publish(database, client, headers, content_id, newer_version, newer_request, publish_older):
+    target = sql.SQL('NEW.id={} AND NEW.version={}').format(sql.Literal(content_id), sql.Literal(newer_version))
+    return _overlap_case_write(database, client, headers, newer_request, publish_older,
+                               'sunday_school_ai_formation_content', 'published_at', target)
+
+
+def _overlap_case_write(database, client, headers, request, attempt, table_name, column, target):
     suffix = uuid.uuid4().hex[:12]
     gate_key = int(suffix, 16)
     gate_trigger = sql.Identifier('practice_publish_gate_' + suffix)
@@ -407,21 +414,21 @@ def _overlapping_case_publish(database, client, headers, content_id, newer_versi
             cur.execute('SELECT current_schema()')
             schema = cur.fetchone()[0]
             function = sql.Identifier(schema, 'practice_publish_gate_' + suffix)
-            table = sql.Identifier(schema, 'sunday_school_ai_formation_content')
+            table = sql.Identifier(schema, table_name)
             cur.execute(sql.SQL(
                 'CREATE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql AS $$ '
-                'BEGIN IF NEW.id={} AND NEW.version={} THEN PERFORM pg_catalog.pg_advisory_xact_lock({}); '
+                'BEGIN IF {} THEN PERFORM pg_catalog.pg_advisory_xact_lock({}); '
                 'END IF; RETURN NEW; END $$'
-            ).format(function, sql.Literal(content_id), sql.Literal(newer_version), sql.Literal(gate_key)))
-            cur.execute(sql.SQL('CREATE TRIGGER {} BEFORE UPDATE OF published_at ON {} '
-                                'FOR EACH ROW EXECUTE FUNCTION {}()').format(gate_trigger, table, function))
+            ).format(function, target, sql.Literal(gate_key)))
+            cur.execute(sql.SQL('CREATE TRIGGER {} BEFORE UPDATE OF {} ON {} FOR EACH ROW '
+                                'EXECUTE FUNCTION {}()').format(gate_trigger, sql.Identifier(column), table, function))
             observer.commit()
         base_url = client.base_url
         assert base_url.host == '127.0.0.1' and base_url.port > 0
         try:
             with httpx.Client(base_url=base_url, timeout=5, trust_env=False) as other_client, \
                     ThreadPoolExecutor(max_workers=1) as pool:
-                path, body = newer_request
+                path, body = request
                 future = pool.submit(other_client.post, path, headers=headers, json=body)
                 try:
                     blocked_pids = []
@@ -435,16 +442,121 @@ def _overlapping_case_publish(database, client, headers, content_id, newer_versi
                         if not blocked_pids:
                             time.sleep(0.01)
                     assert len(blocked_pids) == 1 and blocked_pids[0] != holder_pid
-                    older = publish_older()
+                    competing = attempt()
                 finally:
                     holder.rollback()
-                newer = future.result(timeout=5)
+                pending = future.result(timeout=5)
         finally:
             with observer.cursor() as cur:
                 cur.execute(sql.SQL('DROP TRIGGER {} ON {}').format(gate_trigger, table))
                 cur.execute(sql.SQL('DROP FUNCTION {}()').format(function))
                 observer.commit()
-    return newer, older, holder_pid, blocked_pids[0]
+    return pending, competing, holder_pid, blocked_pids[0]
+
+
+@pytest.mark.parametrize('owner', ['publisher', 'learner'])
+def test_practice_case_learner_and_newer_publication_are_fenced(
+    case_runtime_service, actors, isolated_rate_limits, monkeypatch, owner,
+):
+    client, database, _, _ = case_runtime_service
+    team, (publisher, publisher_headers), learners = actors
+    _configure_env(monkeypatch, team, publisher)
+    _, learner_headers, _ = learners['adult_learner']
+    case_id = 'SYN-LEARN-PUBLISH-' + uuid.uuid4().hex[:10].upper()
+    content_id = 'curriculum.batch10.case.' + case_id.lower()
+    content_path = f'{BASE}/content/{content_id}/versions/2'
+    start_path = f'{BASE}/scenarios/sessions'
+    opening = {'scenario_id': case_id.lower(), 'idempotency_key': 'old-'+uuid.uuid4().hex}
+    fresh = dict(opening, idempotency_key='fresh-'+uuid.uuid4().hex)
+    sessions = []
+
+    with (
+        _inserted_case_row(database, content_id=content_id, version='1', payload=_synthetic_approved_case(case_id),
+                           review_status='approved', published=True),
+        _inserted_case_row(database, content_id=content_id, version='2',
+                           payload=_synthetic_approved_case(case_id, version=2)) as (_, _, digest),
+    ):
+        for role in required_reviews('10'):
+            review = client.post(f'{content_path}/reviews', headers=team[role][1], json={
+                'reviewer_role': role, 'decision': 'approve', 'content_sha256': digest,
+                'reason_codes': REQUIRED_REVIEW_ATTESTATIONS[role],
+            })
+            assert review.status_code == 201, review.text
+        opened = client.post(start_path, headers=learner_headers, json=opening)
+        assert opened.status_code == 201, opened.text
+        sid = opened.json()['session']['id']
+        sessions.append(sid)
+        choices = f'{start_path}/{sid}/choices'
+        choice_body = {'choice': 'observe', 'expected_revision': 1}
+        publication = (f'{content_path}/publish', {'content_sha256': digest, 'reason_code': 'LEARNER_OVERLAP'})
+
+        def try_publication():
+            return client.post(publication[0], headers=publisher_headers, json=publication[1])
+
+        def try_learner_requests():
+            started = client.post(start_path, headers=learner_headers, json=fresh)
+            if started.status_code == 201:
+                sessions.append(started.json()['session']['id'])
+            return [started, client.post(start_path, headers=learner_headers, json=opening),
+                    client.post(choices, headers=learner_headers, json=choice_body)]
+
+        _, before = _bound_session_image(database, sid)
+        try:
+            if owner == 'publisher':
+                pending, rejected, holder, backend = _overlapping_case_publish(
+                    database, client, publisher_headers, content_id, '2', publication, try_learner_requests,
+                )
+            else:
+                target = sql.SQL('NEW.id={}::uuid').format(sql.Literal(sid))
+                pending, competing, holder, backend = _overlap_case_write(
+                    database, client, learner_headers, (choices, choice_body), try_publication,
+                    'sunday_school_ai_formation_records', 'revision', target,
+                )
+                rejected = [competing]
+            pid, after = _bound_session_image(database, sid)
+            publication_image = _emit_postimage(database, 'learner_publication_state_' + owner, content_id, '2')
+            print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+                'label': 'learner_publication_overlap_' + owner, 'backend_pid': pid, 'sha256': _digest(after),
+                'lock_pids': [holder, backend], 'pending': pending.status_code,
+                'competing': [response.status_code for response in rejected], 'unchanged': before == after,
+                'published': publication_image['published_at'] is not None, 'spawned': len(sessions) - 1,
+            }), flush=True)
+            assert pending.status_code == 200, pending.text
+            assert all(response.status_code == 409 for response in rejected)
+            if owner == 'publisher':
+                assert all(response.json() == {'detail': UNAVAILABLE} for response in rejected)
+                assert after == before and len(sessions) == 1
+                revision = 1
+            else:
+                assert rejected[0].json()['detail'] == 'Practice case publication is being changed'
+                assert publication_image['published_at'] is None
+                assert pending.json()['session']['revision'] == 2
+                retried = try_publication()
+                assert retried.status_code == 200, retried.text
+                revision = 2
+                normal_connection = ai_formation._state["get_db"]
+
+                def repeatable_read_connection():
+                    conn = normal_connection()
+                    conn.set_session(isolation_level='REPEATABLE READ')
+                    return conn
+
+                with monkeypatch.context() as patch:
+                    patch.setitem(ai_formation._state, 'get_db', repeatable_read_connection)
+                    denied_publish = try_publication()
+                    denied_start = client.post(start_path, headers=learner_headers, json=fresh)
+                assert denied_publish.status_code == denied_start.status_code == 409
+                assert denied_publish.json()['detail'] == 'Practice case publication requires READ COMMITTED isolation'
+                assert denied_start.json() == {'detail': UNAVAILABLE}
+            progressed = client.post(choices, headers=learner_headers, json=dict(choice_body, expected_revision=revision))
+            assert progressed.status_code == 409
+            exited = client.post(choices, headers=learner_headers, json={'choice': 'skip', 'expected_revision': revision})
+            assert exited.status_code == 200
+        finally:
+            with closing(database()) as conn, conn.cursor() as cur:
+                cur.execute('DELETE FROM sunday_school_ai_formation_audit WHERE resource_id=ANY(%s)', (sessions,))
+                cur.execute('DELETE FROM sunday_school_ai_formation_records WHERE id=ANY(%s::uuid[])', (sessions,))
+                conn.commit()
 
 
 @pytest.mark.parametrize('mode', ['newer_active', 'newer_retired', 'overlap'])
