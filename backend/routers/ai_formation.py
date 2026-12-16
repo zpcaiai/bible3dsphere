@@ -912,23 +912,23 @@ def _practice_case_source(scenario: dict[str, Any]) -> dict[str, str] | None:
     return {"content_id": scenario["contentId"], "content_sha256": scenario["contentSha256"]}
 
 
-def _lock_practice_case_publication(cur, scenario: dict[str, Any]) -> datetime | None:
-    if "caseContract" not in scenario:
-        return None
+def _lock_scenario_publication(cur, scenario: dict[str, Any]) -> datetime | None:
+    practice_case = "caseContract" in scenario
+    content_kinds = sorted(_PRACTICE_CASE_KINDS) if practice_case else ["scenario-runtime-scenarios.seed"]
     try:
         cur.execute(
             "SELECT published_at,content_json FROM sunday_school_ai_formation_content "
             "WHERE id=%s AND version=%s AND content_sha256=%s AND batch_id='10' "
-            "AND content_kind IN ('cases','practice-case') AND review_status='approved' "
+            "AND content_kind = ANY(%s) AND review_status='approved' "
             "AND published_at IS NOT NULL AND retired_at IS NULL FOR SHARE NOWAIT",
-            (scenario["contentId"], scenario["contentVersion"], scenario["contentSha256"]),
+            (scenario["contentId"], scenario["contentVersion"], scenario["contentSha256"], content_kinds),
         )
     except LockNotAvailable as conflict:
         raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE) from conflict
     latest = cur.fetchone()
     if not latest or sha256_text(canonical_json(latest["content_json"])) != scenario["contentSha256"]:
         raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-    return latest["published_at"]
+    return latest["published_at"] if practice_case else None
 
 
 def _scenario_start_replay(
@@ -975,7 +975,7 @@ def start_scenario_session(body: ScenarioStartRequest, request: Request) -> dict
             scenario = next((item for item in _approved_scenarios(cur, context) if item["id"] == body.scenario_id), None)
             if not scenario:
                 raise HTTPException(status_code=404, detail="Approved age-appropriate scenario not found")
-            published_at = _lock_practice_case_publication(cur, scenario)
+            published_at = _lock_scenario_publication(cur, scenario)
             opening: dict[str, Any] = {
                 "scenario_id": scenario["id"],
                 "scenario_version": scenario["contentVersion"],
@@ -1093,7 +1093,7 @@ def choose_scenario_path(session_id: uuid.UUID, body: ScenarioChoiceRequest, req
                     raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE) from invalid_source
                 if eligible is None:
                     raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-                published_at = _lock_practice_case_publication(cur, eligible)
+                published_at = _lock_scenario_publication(cur, eligible)
                 if published_at is not None and current["created_at"] < published_at:
                     raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
             canonical = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

@@ -286,3 +286,58 @@ def test_legacy_seed_digest_protects_catalog_start_and_choice(prepared, changed_
     assert [scenario['id'] for scenario in listed.json()['scenarios']] == [ids['adult']]
     recovered = client.post(start_path, headers=headers, json=fresh_body)
     assert recovered.status_code == 201 and recovered.json()['idempotentReplay'] is False
+
+
+@pytest.mark.parametrize('retirement', ['rollback', 'commit'])
+def test_legacy_seed_retirement_fences_session_writes(prepared, retirement):
+    client, database, email, headers, ids, content_id = prepared
+    save(client, headers, context())
+    start_path = BASE+'/scenarios/sessions'
+    start_body = {'scenario_id': ids['adult'], 'idempotency_key': 'legacy-lock-'+uuid.uuid4().hex, 'retention_days': 1}
+    opened = client.post(start_path, headers=headers, json=start_body)
+    assert opened.status_code == 201, opened.text
+    choice_path = start_path+'/'+opened.json()['session']['id']+'/choices'
+    choice = {'choice': 'observe', 'expected_revision': 1}
+    fresh_body = dict(start_body, idempotency_key='legacy-lock-fresh-'+uuid.uuid4().hex)
+    before = image(database, email)
+
+    with closing(database()) as writer, writer.cursor() as cur:
+        cur.execute('UPDATE sunday_school_ai_formation_content SET retired_at=clock_timestamp() '
+                    'WHERE id=%s AND version=%s AND retired_at IS NULL RETURNING pg_backend_pid()',
+                    (content_id, '1.0.0'))
+        lock_pid, = cur.fetchone()
+        assert lock_pid > 0
+        responses = [
+            client.post(start_path, headers=headers, json=fresh_body),
+            client.post(start_path, headers=headers, json=start_body),
+            client.post(choice_path, headers=headers, json=choice),
+        ]
+        after = image(database, email)
+        statuses = [response.status_code for response in responses]
+        print('LEGACY_PUBLICATION_LOCK ' + json.dumps({
+            'field': retirement, 'lock_pid': lock_pid, 'statuses': statuses, 'unchanged': after == before,
+            'record_delta': len(after[0])-len(before[0]), 'audit_delta': len(after[1])-len(before[1]),
+        }), flush=True)
+        assert statuses == [409, 409, 409]
+        assert all(response.json() == {'detail': 'Scenario is no longer available for this learner'}
+                   for response in responses)
+        assert after == before
+        if retirement == 'commit':
+            writer.commit()
+        else:
+            writer.rollback()
+
+    if retirement == 'commit':
+        retired = image(database, email)
+        assert client.post(start_path, headers=headers, json=fresh_body).status_code == 404
+        assert client.post(choice_path, headers=headers, json=choice).status_code == 409
+        assert image(database, email) == retired
+        skipped = client.post(choice_path, headers=headers, json=dict(choice, choice='skip'))
+        assert skipped.status_code == 200 and skipped.json()['session']['status'] == 'completed'
+    else:
+        replayed = client.post(start_path, headers=headers, json=start_body)
+        assert replayed.status_code == 201 and replayed.json()['idempotentReplay'] is True
+        assert replayed.json()['session']['id'] == opened.json()['session']['id']
+        assert client.post(choice_path, headers=headers, json=choice).status_code == 200
+        recovered = client.post(start_path, headers=headers, json=fresh_body)
+        assert recovered.status_code == 201 and recovered.json()['idempotentReplay'] is False
