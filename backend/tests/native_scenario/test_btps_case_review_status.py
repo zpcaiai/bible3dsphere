@@ -391,6 +391,94 @@ def _bound_session_image(database, session_id):
         return pid, (record, cur.fetchone()[0])
 
 
+@pytest.mark.parametrize(('old_version', 'new_version', 'withdrawal'), [
+    pytest.param('2', '10', 'retirement', id='integer-retirement'),
+    pytest.param('1.2.0', '1.10.0', 'adverse_review', id='semver-adverse-review'),
+])
+def test_withdrawn_newer_case_never_reexposes_old_version(
+    case_runtime_service, actors, isolated_rate_limits, monkeypatch, old_version, new_version, withdrawal,
+):
+    client, database, _, _ = case_runtime_service
+    team, (publisher, publisher_headers), learners = actors
+    _configure_env(monkeypatch, team, publisher)
+    _, headers, _ = learners['adult_learner']
+    case_id = 'SYN-NOFALLBACK-' + uuid.uuid4().hex[:10].upper()
+    scenario_id = case_id.lower()
+    content_id = 'curriculum.batch10.case.' + scenario_id
+    old_payload = _synthetic_approved_case(case_id, version=int(old_version.split('.')[0]))
+    new_payload = dict(_synthetic_approved_case(case_id, version=int(new_version.split('.')[0])),
+                       title='Newer synthetic case')
+    content_path = f'{BASE}/content/{content_id}/versions/{new_version}'
+    start_path = f'{BASE}/scenarios/sessions'
+    opening = {'scenario_id': scenario_id, 'idempotency_key': 'old-'+uuid.uuid4().hex}
+    sessions = []
+
+    def listed_versions():
+        content = client.get(f'{BASE}/content?batch_id=10', headers=headers)
+        catalog = client.get(f'{BASE}/scenarios', headers=headers)
+        assert content.status_code == catalog.status_code == 200
+        return ([row['version'] for row in content.json()['content'] if row['id'] == content_id],
+                [row['contentVersion'] for row in catalog.json()['scenarios'] if row['id'] == scenario_id])
+
+    def review(role, decision):
+        return client.post(f'{content_path}/reviews', headers=team[role][1], json={
+            'reviewer_role': role, 'decision': decision, 'content_sha256': digest,
+            'reason_codes': REQUIRED_REVIEW_ATTESTATIONS[role] if decision == 'approve' else ['WITHDRAWAL'],
+        })
+
+    with (
+        _inserted_case_row(database, content_id=content_id, version=old_version, payload=old_payload,
+                           review_status='approved', published=True),
+        _inserted_case_row(database, content_id=content_id, version=new_version, payload=new_payload) as (_, _, digest),
+    ):
+        assert listed_versions() == ([old_version], [old_version])
+        started = client.post(start_path, headers=headers, json=opening)
+        assert started.status_code == 201, started.text
+        sid = started.json()['session']['id']
+        sessions.append(sid)
+        choices = f'{start_path}/{sid}/choices'
+        try:
+            for role in required_reviews('10'):
+                response = review(role, 'approve')
+                assert response.status_code == 201, response.text
+            published = client.post(f'{content_path}/publish', headers=publisher_headers, json={
+                'content_sha256': digest, 'reason_code': 'SYNTHETIC_NO_FALLBACK',
+            })
+            assert published.status_code == 200, published.text
+            while_live = listed_versions()
+            if withdrawal == 'retirement':
+                withdrawn = client.post(f'{content_path}/retire', headers=publisher_headers)
+                assert withdrawn.status_code == 200, withdrawn.text
+            else:
+                withdrawn = review('theology_reviewer', 'request_changes')
+                assert withdrawn.status_code == 201, withdrawn.text
+            after_withdrawal = listed_versions()
+            _, before = _bound_session_image(database, sid)
+            fresh = client.post(start_path, headers=headers, json=dict(opening, idempotency_key='fresh-'+uuid.uuid4().hex))
+            if fresh.status_code == 201:
+                sessions.append(fresh.json()['session']['id'])
+            replay = client.post(start_path, headers=headers, json=opening)
+            progressed = client.post(choices, headers=headers, json={'choice': 'observe', 'expected_revision': 1})
+            pid, after = _bound_session_image(database, sid)
+            print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+                'label': 'no_version_fallback_' + withdrawal, 'backend_pid': pid, 'sha256': _digest(after),
+                'while_live': while_live, 'after_withdrawal': after_withdrawal, 'unchanged': after == before,
+                'statuses': [fresh.status_code, replay.status_code, progressed.status_code],
+            }), flush=True)
+            assert while_live == ([new_version], [new_version])
+            assert after_withdrawal == ([], [])
+            assert fresh.status_code == replay.status_code == 404
+            assert progressed.status_code == 409 and progressed.json() == {'detail': UNAVAILABLE}
+            assert pid > 0 and after == before
+            safe_exit = client.post(choices, headers=headers, json={'choice': 'skip', 'expected_revision': 1})
+            assert safe_exit.status_code == 200
+        finally:
+            with closing(database()) as conn, conn.cursor() as cur:
+                cur.execute('DELETE FROM sunday_school_ai_formation_audit WHERE resource_id=ANY(%s)', (sessions,))
+                cur.execute('DELETE FROM sunday_school_ai_formation_records WHERE id=ANY(%s::uuid[])', (sessions,))
+                conn.commit()
+
+
 @pytest.mark.parametrize('event', [
     'retirement', 'adverse_review', 'publish_retry', 'publication_lock',
     'legacy_retirement', 'legacy_adverse_review', 'legacy_publish_retry',

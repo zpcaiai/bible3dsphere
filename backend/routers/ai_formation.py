@@ -615,15 +615,17 @@ def approved_content(
                 raise HTTPException(status_code=403, detail="Requested age band does not match the saved learner context")
             cur.execute(
                 "SELECT id,batch_id,content_kind,version,content_sha256,authority_level,age_bands_json,content_json,published_at,source_provenance_json "
-                "FROM sunday_school_ai_formation_content "
+                + _RELEASED_PRACTICE_CASE_PEERS
+                + "FROM sunday_school_ai_formation_content c "
                 "WHERE review_status='approved' AND published_at IS NOT NULL AND retired_at IS NULL "
                 "AND (%s IS NULL OR batch_id=%s) ORDER BY batch_id,id,version",
-                (batch_id, batch_id),
+                (sorted(_PRACTICE_CASE_KINDS), batch_id, batch_id),
             )
             items = []
             for raw_row in cur.fetchall():
                 row = dict(raw_row)
                 provenance = row.pop("source_provenance_json")
+                released_peer_versions = row.pop("released_peer_versions")
                 if _qualification_blocked(row["id"], provenance):
                     raise HTTPException(status_code=409, detail="Qualification-only content is not available for learners")
                 age_bands = row["age_bands_json"]
@@ -636,6 +638,8 @@ def approved_content(
                 if row["content_sha256"] != sha256_text(canonical_json(row["content_json"])):
                     raise HTTPException(status_code=409, detail="Published content payload integrity requires correction")
                 if row["batch_id"] == "10" and row["content_kind"] in _PRACTICE_CASE_KINDS:
+                    if not _is_current_released_practice_case(row["version"], released_peer_versions):
+                        continue
                     source = row["content_json"]
                     project_practice_case_contract(
                         source,
@@ -681,6 +685,12 @@ _PRACTICE_CASE_KINDS = {"cases", "practice-case"}
 _LEGACY_SCENARIO_SEED_KIND = "scenario-runtime-scenarios.seed"
 _SCENARIO_CONTENT_KINDS = _PRACTICE_CASE_KINDS | {_LEGACY_SCENARIO_SEED_KIND}
 _SCENARIO_UNAVAILABLE = "Scenario is no longer available for this learner"
+_RELEASED_PRACTICE_CASE_PEERS = (
+    ", ARRAY(SELECT peer.version FROM sunday_school_ai_formation_content peer "
+    "WHERE c.batch_id='10' AND c.content_kind = ANY(%s) "
+    "AND peer.id=c.id AND peer.batch_id=c.batch_id AND peer.version<>c.version "
+    "AND (peer.published_at IS NOT NULL OR peer.retired_at IS NOT NULL)) AS released_peer_versions "
+)
 
 
 def _non_empty_str(value: Any) -> bool:
@@ -689,6 +699,21 @@ def _non_empty_str(value: Any) -> bool:
 
 def _non_empty_str_list(value: Any) -> bool:
     return isinstance(value, list) and len(value) >= 1 and all(_non_empty_str(item) for item in value)
+
+
+def _practice_case_version_key(value: str) -> tuple[int, int, int]:
+    if not _non_empty_str(value) or len(value) > 30:
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+    match = re.fullmatch(r"([0-9]+)(?:\.([0-9]+)\.([0-9]+))?", value)
+    if not match:
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+    major, minor, patch = match.groups()
+    return int(major), int(minor or "0"), int(patch or "0")
+
+
+def _is_current_released_practice_case(version: str, released_peer_versions: list[str]) -> bool:
+    current = _practice_case_version_key(version)
+    return all(current > _practice_case_version_key(peer) for peer in released_peer_versions)
 
 
 def project_practice_case_contract(
@@ -705,15 +730,8 @@ def project_practice_case_contract(
     version = source.get("version")
     if not _non_empty_str(case_id) or type(version) is not int or version < 1:
         raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-    if not _non_empty_str(content_version) or len(content_version) > 30:
+    if _practice_case_version_key(content_version)[0] != version:
         raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-    if content_version.isascii() and content_version.isdigit():
-        if int(content_version) != version:
-            raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-    else:
-        semver_match = re.fullmatch(r"([0-9]+)\.[0-9]+\.[0-9]+", content_version)
-        if not semver_match or int(semver_match.group(1)) != version:
-            raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
     scenario_id = case_id.strip().lower()
     if not _SCENARIO_ID_RE.fullmatch(scenario_id):
         raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
@@ -857,11 +875,12 @@ def _case_publication_allowed(content: dict[str, Any], content_id: str, version:
 def _approved_scenarios(cur, context: dict[str, str]) -> list[dict[str, Any]]:
     cur.execute(
         "SELECT id,content_kind,version,content_sha256,content_json,age_bands_json,source_provenance_json "
-        "FROM sunday_school_ai_formation_content "
+        + _RELEASED_PRACTICE_CASE_PEERS
+        + "FROM sunday_school_ai_formation_content c "
         "WHERE batch_id='10' AND content_kind = ANY(%s) "
         "AND review_status='approved' AND published_at IS NOT NULL AND retired_at IS NULL "
         "ORDER BY published_at DESC,version DESC",
-        (sorted(_SCENARIO_CONTENT_KINDS),),
+        (sorted(_PRACTICE_CASE_KINDS), sorted(_SCENARIO_CONTENT_KINDS)),
     )
     audiences = {_SCENARIO_AUDIENCE[context["age_band"]], context.get("role", "learner")}
     results: list[dict[str, Any]] = []
@@ -874,10 +893,13 @@ def _approved_scenarios(cur, context: dict[str, str]) -> list[dict[str, Any]]:
             for age in age_bands
         ):
             raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+        practice_case = row["content_kind"] in _PRACTICE_CASE_KINDS
+        if practice_case and not _is_current_released_practice_case(row["version"], row["released_peer_versions"]):
+            continue
         source = row["content_json"]
         if row["content_sha256"] != sha256_text(canonical_json(source)):
             raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-        if row["content_kind"] in _PRACTICE_CASE_KINDS:
+        if practice_case:
             projected = project_practice_case_contract(
                 source,
                 content_id=row["id"],
@@ -920,16 +942,21 @@ def _lock_scenario_publication(cur, scenario: dict[str, Any]) -> datetime:
     content_kinds = sorted(_PRACTICE_CASE_KINDS) if practice_case else [_LEGACY_SCENARIO_SEED_KIND]
     try:
         cur.execute(
-            "SELECT published_at,content_json FROM sunday_school_ai_formation_content "
+            "SELECT published_at,content_json,version "
+            + _RELEASED_PRACTICE_CASE_PEERS
+            + "FROM sunday_school_ai_formation_content c "
             "WHERE id=%s AND version=%s AND content_sha256=%s AND batch_id='10' "
             "AND content_kind = ANY(%s) AND review_status='approved' "
-            "AND published_at IS NOT NULL AND retired_at IS NULL FOR SHARE NOWAIT",
-            (scenario["contentId"], scenario["contentVersion"], scenario["contentSha256"], content_kinds),
+            "AND published_at IS NOT NULL AND retired_at IS NULL FOR SHARE OF c NOWAIT",
+            (sorted(_PRACTICE_CASE_KINDS), scenario["contentId"], scenario["contentVersion"],
+             scenario["contentSha256"], content_kinds),
         )
     except LockNotAvailable as conflict:
         raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE) from conflict
     latest = cur.fetchone()
     if not latest or sha256_text(canonical_json(latest["content_json"])) != scenario["contentSha256"]:
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+    if practice_case and not _is_current_released_practice_case(latest["version"], latest["released_peer_versions"]):
         raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
     return latest["published_at"]
 
