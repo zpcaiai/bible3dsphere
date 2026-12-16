@@ -16,6 +16,7 @@ IMAGES = {
 }
 MODULES = ('pytest', 'pytest_cov', 'fastapi', 'psycopg2', 'httpx', 'uvicorn',
            'pydantic', 'yaml', 'jsonschema', 'slowapi', 'bcrypt')
+DAEMON_INFO_FORMAT = '{"id":{{json .ID}},"os":{{json .OSType}},"security_options":{{json .SecurityOptions}}}'
 PROGRAM = (
     'import sys,sysconfig,os,importlib.util,json;'
     "paths=[sysconfig.get_path('purelib'),'/usr/lib/python3/dist-packages'];"
@@ -37,6 +38,68 @@ def confirmed_missing(code: int, output: str, name: str) -> bool:
         f'Error response from daemon: No such object: {name}',
     }
     return bool(lines) and lines[-1] in expected and lines[:-1] in ([], ['[]'])
+
+
+def inspect_image(command, image: str) -> dict:
+    """Observe the exact cached image without allocating a container."""
+    code, output = command(['image', 'inspect', image], check=False)
+    observation = {'image': image, 'exit_code': code, 'status': 'INCONCLUSIVE'}
+    if type(code) is not int:
+        return observation
+    if code != 0:
+        missing = f'Error response from daemon: No such image: {image}'
+        if code == 1 and output.strip().splitlines() in ([missing], ['[]', missing]):
+            observation['status'] = 'MISSING'
+        return observation
+
+    try:
+        rows = json.loads(output)
+    except json.JSONDecodeError:
+        return observation
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return observation
+    meta = rows[0]
+    config, architecture = meta.get('Config'), meta.get('Architecture')
+    if (meta.get('Id') != image or meta.get('Os') != 'linux'
+            or not isinstance(architecture, str) or not architecture.strip()
+            or not isinstance(config, dict) or config.get('Volumes') not in (None, {})):
+        observation['status'] = 'REJECTED_POLICY'
+        return observation
+    observation.update(status='ADMITTED', architecture=architecture)
+    return observation
+
+
+def inspect_daemon(command) -> dict:
+    """Project the daemon identity and explicit rootless metadata without effects."""
+    code, output = command(['info', '--format', DAEMON_INFO_FORMAT], check=False)
+    if type(code) is not int or code != 0 or not isinstance(output, str):
+        return {'status': 'INCONCLUSIVE'}
+    try:
+        info = json.loads(output)
+    except json.JSONDecodeError:
+        return {'status': 'INCONCLUSIVE'}
+    if not isinstance(info, dict) or set(info) != {'id', 'os', 'security_options'}:
+        return {'status': 'INCONCLUSIVE'}
+    daemon_id, os_type, options = info['id'], info['os'], info['security_options']
+    if (not isinstance(daemon_id, str) or not daemon_id or any(c.isspace() for c in daemon_id)
+            or not isinstance(os_type, str) or not os_type
+            or not isinstance(options, list) or any(not isinstance(item, str) for item in options)):
+        return {'status': 'INCONCLUSIVE'}
+    rootless = 'name=rootless' in options
+    if os_type != 'linux':
+        status = 'LINUX_REQUIRED'
+    elif not rootless:
+        status = 'ROOTLESS_REQUIRED'
+    else:
+        status = 'ADMITTED'
+    return {'id': daemon_id, 'os': os_type, 'rootless': rootless, 'status': status}
+
+
+def require_probe_daemon(expected: dict, observed: dict) -> None:
+    if observed['status'] == 'INCONCLUSIVE' or observed != expected:
+        raise RuntimeError('DAEMON_CHANGED_KEEP_FENCE')
+    if observed['status'] != 'ADMITTED':
+        raise RuntimeError('LINUX_ROOTLESS_DAEMON_REQUIRED')
 
 
 def release_fence(code: int, output: str, name: str, fence: Path) -> None:
@@ -107,7 +170,7 @@ def inventory(output: Path) -> int:
     elmos = Path('/Users/stephen/DevProjects/AIProjects/elmos')
     coord = elmos/'.ai-progress'
     expected_tools = {
-        elmos/'tooling/bytecode_owned_process.py': '93ed9723f35608ce2de29affe1d824abff42c9ac8760f27f3bab48b9afd27736',
+        elmos/'tooling/bytecode_owned_process.py': '0bfa862af945950fb845cddc730ba23d017e207c5e1e4d408b2c99d5960a0d7d',
         Path('/Users/stephen/.codex/visualizations/2026/12/03/01a23b3f-d3d3-7ba1-b8c3-c5542e653caa/v110/local-pg17/owned_pg17.py'):
             'b74f790135050835aec89ed407ba504af623117b870df2689d55c65ef26d5e61',
     }
@@ -166,9 +229,7 @@ def inventory(output: Path) -> int:
         return row['exitCode'], log.read_text()
 
     def check_daemon():
-        _, text = command(['info', '--format', '{{.ID}}'])
-        if text.strip() != record['daemon_id']:
-            raise RuntimeError('DAEMON_CHANGED_KEEP_FENCE')
+        require_probe_daemon(record['daemon_admission'], inspect_daemon(command))
 
     try:
         for filename, mode in [('disk-capacity-cleanup.lock', fcntl.LOCK_SH), ('btps-r1-native.lock', fcntl.LOCK_EX)]:
@@ -185,17 +246,24 @@ def inventory(output: Path) -> int:
         if not endpoint.startswith('unix:///'):
             raise ValueError('LOCAL_UNIX_DAEMON_REQUIRED')
         daemon[:] = ['--host', endpoint]
-        _, text = command(['info', '--format', '{{.ID}}'])
-        record['daemon_id'], record['daemon_endpoint'] = text.strip(), endpoint
-        for image, python in IMAGES.items():
-            _, text = command(['image', 'inspect', image])
-            meta = json.loads(text)[0]
-            if meta['Id'] != image or meta['Os'] != 'linux' or meta.get('Config', {}).get('Volumes'):
-                raise ValueError('UNEXPECTED_IMAGE')
+        record['daemon_endpoint'] = endpoint
+        record['daemon_admission'] = inspect_daemon(command)
+        if record['daemon_admission']['status'] == 'INCONCLUSIVE':
+            raise RuntimeError('DAEMON_ID_UNAVAILABLE')
+        record['daemon_id'] = record['daemon_admission']['id']
+        image_admission = [inspect_image(command, image) for image in IMAGES]
+        record['image_admission'] = image_admission
+        check_daemon()
+        if any(row['status'] != 'ADMITTED' for row in image_admission):
+            raise RuntimeError('IMAGE_ADMISSION_DENIED')
+        for admitted in image_admission:
+            image = admitted['image']
+            python = IMAGES[image]
+            admission()
+            check_daemon()
             name = 'btps-locality-probe-'+uuid.uuid4().hex
             durable(fence, {'owner': owner, 'name': name, 'image': image,
                             'daemon': endpoint, 'receipt': str(output/'receipt.json')})
-            admission()
             command(['create', '--pull=never', '--name', name, '--label', 'uk.holiness.btps.locality='+owner,
                      '--network=none', '--read-only', '--user=65534:65534', '--cap-drop=ALL',
                      '--security-opt=no-new-privileges:true', '--pids-limit=64', '--memory=512m', '--cpus=1',
@@ -221,10 +289,11 @@ def inventory(output: Path) -> int:
                 'resource_still_exists': True, 'fence_sha256': before,
                 'unknown_endpoint_exit_code': code, 'source_acceptance': 'NOT_RUN',
             })
+            check_daemon()
             code, text = command(['start', '--attach', name], check=False)
             value = json.loads(text) if code == 0 else {'probe': 'UNAVAILABLE', 'exit_code': code}
             missing = validate_probe(value) if code == 0 else list(MODULES)
-            record['images'].append({'image': image, 'architecture': meta['Architecture'],
+            record['images'].append({'image': image, 'architecture': admitted['architecture'],
                                       'observation': value, 'missing_modules': missing,
                                       'capability_only': True, 'source_acceptance': 'NOT_RUN'})
             _, text = command(['container', 'inspect', name])

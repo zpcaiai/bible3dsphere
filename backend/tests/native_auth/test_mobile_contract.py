@@ -62,7 +62,7 @@ def service():
     names = {'_get_user', '_get_user_by_email', '_create_user', '_make_session',
              '_get_session_user', '_set_session_cookie', '_clear_session_cookie',
              '_request_is_https', '_security_audit', '_generate_code',
-             '_is_admin', '_invalidate_admin_cache'}
+             '_is_admin', '_is_current_admin', '_invalidate_admin_cache'}
     original = root / 'main.py'
     nodes = [node for node in ast.parse(original.read_text()).body
              if isinstance(node, ast.FunctionDef) and node.name in names]

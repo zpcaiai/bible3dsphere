@@ -706,7 +706,18 @@ def evaluate_blind_protocol_gate(
     ratings_by_slot: dict[str, list[dict[str, Any]]] = {}
     for r in rating_list:
         ratings_by_slot.setdefault(r["slot_id"], []).append(r)
+    unverifiable_evaluator_identities = 0
+    non_distinct_evaluator_slots = 0
     for sid in ratings_by_slot:
+        evaluator_identities = []
+        for rating in ratings_by_slot[sid]:
+            identity = rating.get("evaluator_identity")
+            if not isinstance(identity, str) or not identity.strip() or identity.strip().casefold() == "[erased]":
+                unverifiable_evaluator_identities += 1
+            else:
+                evaluator_identities.append(identity.strip().casefold())
+        if len(evaluator_identities) != len(set(evaluator_identities)):
+            non_distinct_evaluator_slots += 1
         ratings_by_slot[sid].sort(
             key=lambda r: (
                 1 if str(r.get("evaluator_identity", "")).strip() == "[erased]" else 0,
@@ -717,6 +728,7 @@ def evaluate_blind_protocol_gate(
         )
 
     dual_pairs: list[tuple[str, str]] = []
+    dual_rater_cohorts: set[tuple[str, str]] = set()
     multi_cohorts: dict[int, list[list[str]]] = {}
     single_rater_slots = 0
     disagreement_slots: list[str] = []
@@ -764,6 +776,12 @@ def evaluate_blind_protocol_gate(
 
         if len(verdicts) == 2:
             dual_pairs.append((verdicts[0], verdicts[1]))
+            identities = [r.get("evaluator_identity") for r in s_ratings]
+            if all(isinstance(identity, str) and identity.strip() and identity.strip().casefold() != "[erased]"
+                   for identity in identities):
+                pair = tuple(sorted(identity.strip().casefold() for identity in identities))
+                if len(set(pair)) == 2:
+                    dual_rater_cohorts.add(pair)
         else:
             multi_cohorts.setdefault(len(verdicts), []).append(verdicts)
 
@@ -792,6 +810,25 @@ def evaluate_blind_protocol_gate(
 
     strict_t = THRESHOLD_PROFILES["strict_r1_candidate"]
     blockers: list[str] = []
+    stratum_counts = Counter(
+        s["stratum"] for s in slot_list if isinstance(s.get("stratum"), str)
+    )
+    unknown_strata = sum(
+        1 for s in slot_list
+        if not isinstance(s.get("stratum"), str) or s["stratum"] not in BLIND_STRATA_QUOTAS
+    )
+    for stratum, required_count in BLIND_STRATA_QUOTAS.items():
+        actual_count = stratum_counts[stratum]
+        if actual_count != required_count:
+            blockers.append(f"STRATUM_DENOMINATOR_MISMATCH:{stratum}:{actual_count}/{required_count}")
+    if unknown_strata:
+        blockers.append(f"UNKNOWN_BLIND_STRATA:{unknown_strata}")
+    if unverifiable_evaluator_identities:
+        blockers.append(f"UNVERIFIABLE_EVALUATOR_IDENTITIES:{unverifiable_evaluator_identities}")
+    if non_distinct_evaluator_slots:
+        blockers.append(f"NON_DISTINCT_EVALUATOR_SLOTS:{non_distinct_evaluator_slots}")
+    if len(dual_rater_cohorts) > 1:
+        blockers.append(f"COHEN_RATER_COHORT_MISMATCH:{len(dual_rater_cohorts)}")
     if protocol.get("committee_status") != "COMMITTEE_LOCKED":
         blockers.append("COMMITTEE_PROTOCOL_UNLOCKED")
     if protocol.get("active_threshold_profile") != "strict_r1_candidate":

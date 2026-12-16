@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime
 import hashlib
 import json
@@ -10,10 +11,10 @@ import re
 import uuid
 from typing import Any, get_args
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 import psycopg2
 from psycopg2.errors import LockNotAvailable
-from psycopg2.extras import Json, RealDictCursor
+from psycopg2.extras import Json, RealDictCursor, execute_values
 from pydantic import ValidationError
 
 from ai_formation import BATCHES, MODULE_MANIFEST, TRACKS
@@ -33,6 +34,7 @@ from ai_formation.contracts import (
     ContentPublicationRequest,
     ContentReviewCreate,
     LearnerContextV1,
+    PracticeCaseSessionV1,
     RecordEnvelopeCreate,
     RecordEnvelopePatch,
     RecordStateTransition,
@@ -87,6 +89,7 @@ _HUMAN_GATE_AUTHORITY = {
 
 
 def init_ai_formation_router(*, get_db, release_db, get_session_user, is_admin=None) -> None:
+    schema_catalog()
     _state.update(locals())
 
 
@@ -180,24 +183,31 @@ def _connection():
 def _saved_learner_context(cur, tenant_id: str, email: str) -> dict[str, str] | None:
     _lock_learner_context(cur, tenant_id, email, exclusive=False)
     cur.execute(
-        "SELECT COALESCE(payload_json->>'age_band',payload_json->>'ageBand') AS age_band,"
+        "SELECT status,updated_at,COALESCE(payload_json->>'age_band',payload_json->>'ageBand') AS age_band,"
+        "(payload_json ?& ARRAY['age_band','ageBand'] AND "
+        "(payload_json->'age_band') IS DISTINCT FROM (payload_json->'ageBand')) AS age_alias_conflict,"
         "COALESCE(payload_json->>'role','learner') AS role,payload_json->'consent' AS consent "
         "FROM sunday_school_ai_formation_records "
         "WHERE tenant_id=%s AND email=%s AND deleted_at IS NULL "
         "AND (record_type='learner_context' OR schema_name='learner-context') "
-        "ORDER BY updated_at DESC LIMIT 1",
+        "ORDER BY updated_at DESC LIMIT 2",
         (tenant_id, email),
     )
-    row = cur.fetchone()
-    if not row or not row.get("age_band"):
+    newest = cur.fetchall()
+    if not newest:
         return None
-    if (
+    row = newest[0]
+    # Record identifiers cannot establish which tied update came last.
+    if len(newest) == 2 and row["updated_at"] == newest[1]["updated_at"]:
+        raise HTTPException(status_code=409, detail="Stored learner context order requires correction")
+    if row["status"] != "active" or not row.get("age_band"):
+        return None
+    if row["age_alias_conflict"] or (
         row["age_band"] not in get_args(LearnerContextV1.model_fields["age_band"].annotation)
         or row["role"] not in get_args(LearnerContextV1.model_fields["role"].annotation)
     ):
         raise HTTPException(status_code=409, detail="Stored learner audience requires correction")
-    projection = dict(row)
-    consent = projection.pop("consent")
+    consent = row["consent"]
     if not isinstance(consent, dict):
         raise HTTPException(status_code=409, detail="Stored learner consent requires correction")
     required_flags = (("data_minimization_accepted", "dataMinimizationAccepted"),)
@@ -207,7 +217,7 @@ def _saved_learner_context(cur, tenant_id: str, email: str) -> dict[str, str] | 
         values = [consent[name] for name in aliases if name in consent]
         if not values or any(value is not True for value in values):
             raise HTTPException(status_code=409, detail="Stored learner consent requires correction")
-    return projection
+    return {"age_band": row["age_band"], "role": row["role"]}
 
 
 def _release(conn) -> None:
@@ -302,6 +312,8 @@ def create_record(body: RecordEnvelopeCreate, request: Request) -> dict[str, Any
     _require_enabled()
     user = _user(request)
     tenant_id, email = _identity(user["email"])
+    if body.record_type == RecordType.SCENARIO_SESSION and "practice_case_source" in body.payload:
+        raise HTTPException(status_code=422, detail="Practice case source is assigned by the scenario start route")
     batch_id, schema_name, schema_version, normalized = _normalize_record(body, tenant_id=tenant_id, email=email)
     canonical = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     payload_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -402,7 +414,8 @@ def update_record(record_id: uuid.UUID, body: RecordEnvelopePatch, request: Requ
             _owner(cur, email)
             _lock_learner_context(cur, tenant_id, email, exclusive=True)
             cur.execute(
-                "SELECT record_type,schema_name,revision FROM sunday_school_ai_formation_records "
+                "SELECT record_type,schema_name,revision,payload_json ? 'practice_case_source' AS bound_practice_case "
+                "FROM sunday_school_ai_formation_records "
                 "WHERE id=%s AND tenant_id=%s AND email=%s AND deleted_at IS NULL FOR UPDATE",
                 (str(record_id), tenant_id, email),
             )
@@ -411,6 +424,10 @@ def update_record(record_id: uuid.UUID, body: RecordEnvelopePatch, request: Requ
                 raise HTTPException(status_code=404, detail="AI formation record not found")
             if current["revision"] != body.expected_revision:
                 raise HTTPException(status_code=409, detail="Record was updated by another request")
+            if current["record_type"] == RecordType.SCENARIO_SESSION and (
+                current["bound_practice_case"] or "practice_case_source" in body.payload
+            ):
+                raise HTTPException(status_code=409, detail="Bound practice case sessions must use the choices route")
             schema_version, normalized = _validate_existing(
                 current["schema_name"], current["record_type"], body.payload, tenant_id=tenant_id, email=email
             )
@@ -454,7 +471,8 @@ def transition_record(record_id: uuid.UUID, body: RecordStateTransition, request
             _owner(cur, email)
             _lock_learner_context(cur, tenant_id, email, exclusive=True)
             cur.execute(
-                "SELECT status,revision FROM sunday_school_ai_formation_records "
+                "SELECT status,revision,record_type,payload_json ? 'practice_case_source' AS bound_practice_case "
+                "FROM sunday_school_ai_formation_records "
                 "WHERE id=%s AND tenant_id=%s AND email=%s AND deleted_at IS NULL FOR UPDATE",
                 (str(record_id), tenant_id, email),
             )
@@ -463,6 +481,8 @@ def transition_record(record_id: uuid.UUID, body: RecordStateTransition, request
                 raise HTTPException(status_code=404, detail="AI formation record not found")
             if current["revision"] != body.expected_revision:
                 raise HTTPException(status_code=409, detail="Record was updated by another request")
+            if current["record_type"] == RecordType.SCENARIO_SESSION and current["bound_practice_case"]:
+                raise HTTPException(status_code=409, detail="Bound practice case sessions must use the choices route")
             target = allowed.get((current["status"], body.transition))
             if not target:
                 raise HTTPException(status_code=409, detail=f"Illegal transition: {current['status']} -> {body.transition}")
@@ -494,6 +514,8 @@ def delete_record(record_id: uuid.UUID, request: Request) -> dict[str, Any]:
     conn = _connection()
     try:
         with conn.cursor() as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Record erasure requires an explicit database transaction")
             _owner(cur, email)
             _lock_learner_context(cur, tenant_id, email, exclusive=True)
             cur.execute(
@@ -549,6 +571,8 @@ def delete_all_records(request: Request) -> dict[str, Any]:
     conn = _connection()
     try:
         with conn.cursor() as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Record erasure requires an explicit database transaction")
             _owner(cur, email)
             _lock_learner_context(cur, tenant_id, email, exclusive=True)
             cur.execute(
@@ -571,7 +595,11 @@ def delete_all_records(request: Request) -> dict[str, Any]:
         _release(conn)
 
 
-@router.get("/content")
+def _no_store_learner_response(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+
+
+@router.get("/content", dependencies=[Depends(_no_store_learner_response)])
 def approved_content(
     request: Request,
     batch_id: str | None = Query(default=None, pattern=r"^(0[1-9]|1[0-2])$"),
@@ -592,15 +620,18 @@ def approved_content(
                 raise HTTPException(status_code=403, detail="Requested age band does not match the saved learner context")
             cur.execute(
                 "SELECT id,batch_id,content_kind,version,content_sha256,authority_level,age_bands_json,content_json,published_at,source_provenance_json "
-                "FROM sunday_school_ai_formation_content "
+                + _PUBLICATION_REVIEW_METADATA
+                + _RELEASED_PRACTICE_CASE_PEERS
+                + "FROM sunday_school_ai_formation_content c "
                 "WHERE review_status='approved' AND published_at IS NOT NULL AND retired_at IS NULL "
                 "AND (%s IS NULL OR batch_id=%s) ORDER BY batch_id,id,version",
-                (batch_id, batch_id),
+                (sorted(_PRACTICE_CASE_KINDS), batch_id, batch_id),
             )
             items = []
             for raw_row in cur.fetchall():
                 row = dict(raw_row)
                 provenance = row.pop("source_provenance_json")
+                released_peer_versions = row.pop("released_peer_versions")
                 if _qualification_blocked(row["id"], provenance):
                     raise HTTPException(status_code=409, detail="Qualification-only content is not available for learners")
                 age_bands = row["age_bands_json"]
@@ -612,8 +643,26 @@ def approved_content(
                     raise HTTPException(status_code=409, detail="Published content age metadata requires correction")
                 if row["content_sha256"] != sha256_text(canonical_json(row["content_json"])):
                     raise HTTPException(status_code=409, detail="Published content payload integrity requires correction")
-                if stored_age_band in age_bands:
-                    items.append(row)
+                if row["batch_id"] == "10" and row["content_kind"] in _PRACTICE_CASE_KINDS:
+                    if not _is_current_released_practice_case(row["version"], released_peer_versions):
+                        continue
+                    source = row["content_json"]
+                    project_practice_case_contract(
+                        source,
+                        content_id=row["id"],
+                        content_version=row["version"],
+                        content_sha256=row["content_sha256"],
+                    )
+                    if not _practice_case_visible_to(source, age_bands, context):
+                        continue
+                elif stored_age_band not in age_bands:
+                    continue
+                items.append(row)
+            current = _publication_approvals_current(cur, items)
+            items = [row for row in items if (row["id"], row["version"]) in current]
+            for row in items:
+                for field in ("required_reviews_json", "created_by", "has_review_history"):
+                    row.pop(field)
         return {"ok": True, "content": items, "contextRequired": False, "ageBand": stored_age_band}
     except Exception:
         conn.rollback()
@@ -643,7 +692,21 @@ _CASE_AUTHORITIES = {
 }
 _CASE_LEARNING_LEVELS = {"L1", "L2", "L3", "L4", "L5", "L6", "L7"}
 _CASE_VARIANTS = {"A", "B", "C"}
+_PRACTICE_CASE_KINDS = {"cases", "practice-case"}
+_LEGACY_SCENARIO_SEED_KIND = "scenario-runtime-scenarios.seed"
+_SCENARIO_CONTENT_KINDS = _PRACTICE_CASE_KINDS | {_LEGACY_SCENARIO_SEED_KIND}
 _SCENARIO_UNAVAILABLE = "Scenario is no longer available for this learner"
+_PUBLICATION_REVIEW_METADATA = (
+    ", c.required_reviews_json, c.created_by, EXISTS ("
+    "SELECT 1 FROM sunday_school_ai_formation_content_reviews history "
+    "WHERE history.content_id=c.id AND history.content_version=c.version) AS has_review_history "
+)
+_RELEASED_PRACTICE_CASE_PEERS = (
+    ", ARRAY(SELECT peer.version FROM sunday_school_ai_formation_content peer "
+    "WHERE c.batch_id='10' AND c.content_kind = ANY(%s) "
+    "AND peer.id=c.id AND peer.batch_id=c.batch_id AND peer.version<>c.version "
+    "AND (peer.published_at IS NOT NULL OR peer.retired_at IS NOT NULL)) AS released_peer_versions "
+)
 
 
 def _non_empty_str(value: Any) -> bool:
@@ -652,6 +715,72 @@ def _non_empty_str(value: Any) -> bool:
 
 def _non_empty_str_list(value: Any) -> bool:
     return isinstance(value, list) and len(value) >= 1 and all(_non_empty_str(item) for item in value)
+
+
+def _practice_case_version_key(value: str) -> tuple[int, int, int]:
+    if not _non_empty_str(value) or len(value) > 30:
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+    match = re.fullmatch(r"([0-9]+)(?:\.([0-9]+)\.([0-9]+))?", value)
+    if not match:
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+    major, minor, patch = match.groups()
+    return int(major), int(minor or "0"), int(patch or "0")
+
+
+def _is_current_released_practice_case(version: str, released_peer_versions: list[str]) -> bool:
+    current = _practice_case_version_key(version)
+    return all(current > _practice_case_version_key(peer) for peer in released_peer_versions)
+
+
+def _lock_practice_case_release(cur, content_id: str, *, exclusive: bool) -> None:
+    lock_function = (
+        "pg_catalog.pg_try_advisory_xact_lock" if exclusive else "pg_catalog.pg_try_advisory_xact_lock_shared"
+    )
+    cur.execute(
+        "SELECT pg_catalog.current_setting('transaction_isolation') AS isolation, "
+        + lock_function
+        + "(pg_catalog.hashtextextended("
+        "pg_catalog.jsonb_build_array('btps:practice-case-publication:v1', "
+        "'sunday_school_ai_formation_content'::regclass::oid, %s::text)::text, 0)) AS acquired",
+        (content_id,),
+    )
+    lock = cur.fetchone()
+    if lock["isolation"] != "read committed":
+        detail = "Practice case publication requires READ COMMITTED isolation" if exclusive else _SCENARIO_UNAVAILABLE
+        raise HTTPException(status_code=409, detail=detail)
+    if not lock["acquired"]:
+        detail = "Practice case publication is being changed" if exclusive else _SCENARIO_UNAVAILABLE
+        raise HTTPException(status_code=409, detail=detail)
+
+
+def _practice_case_release_is_current(cur, content_id: str, version: str) -> bool:
+    # READ COMMITTED gives this statement a fresh snapshot after the asset lock is held.
+    cur.execute(
+        "SELECT c.version "
+        + _RELEASED_PRACTICE_CASE_PEERS
+        + "FROM sunday_school_ai_formation_content c WHERE c.id=%s AND c.version=%s",
+        (sorted(_PRACTICE_CASE_KINDS), content_id, version),
+    )
+    peers = cur.fetchone()["released_peer_versions"]
+    return _is_current_released_practice_case(version, peers)
+
+
+def _require_practice_case_publication_head(cur, content_id: str, version: str) -> None:
+    _lock_practice_case_release(cur, content_id, exclusive=True)
+    if not _practice_case_release_is_current(cur, content_id, version):
+        raise HTTPException(status_code=409, detail="A newer or equivalent practice case version has already been released")
+
+
+def _scenario_can_publish_after_review(cur, content_id: str, version: str, content: dict[str, Any]) -> bool:
+    try:
+        if content["content_kind"] in _PRACTICE_CASE_KINDS:
+            _lock_practice_case_release(cur, content_id, exclusive=False)
+            if not _practice_case_release_is_current(cur, content_id, version):
+                return False
+        _require_scenario_publication_identity(cur, content_id, version, content, exclusive=False)
+    except HTTPException:
+        return False
+    return True
 
 
 def project_practice_case_contract(
@@ -668,15 +797,8 @@ def project_practice_case_contract(
     version = source.get("version")
     if not _non_empty_str(case_id) or type(version) is not int or version < 1:
         raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-    if not _non_empty_str(content_version) or len(content_version) > 30:
+    if _practice_case_version_key(content_version)[0] != version:
         raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-    if content_version.isascii() and content_version.isdigit():
-        if int(content_version) != version:
-            raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-    else:
-        semver_match = re.fullmatch(r"([0-9]+)\.[0-9]+\.[0-9]+", content_version)
-        if not semver_match or int(semver_match.group(1)) != version:
-            raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
     scenario_id = case_id.strip().lower()
     if not _SCENARIO_ID_RE.fullmatch(scenario_id):
         raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
@@ -730,8 +852,8 @@ def project_practice_case_contract(
         safety_disposition = "LEGACY_SUPERSEDED_NO_LEARNER_RELEASE"
     if not allow_draft_source and (
         source.get("publication_allowed") is not True
-        or source.get("review_status") in {"DRAFT", "PENDING", "REJECTED"}
-        or safety_disposition.endswith("_NO_LEARNER_RELEASE")
+        or source.get("review_status") != "APPROVED"
+        or safety_disposition != "LEARNER_SAFE_BOUNDED_PRACTICE"
     ):
         raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
     options = source.get("options")
@@ -793,66 +915,215 @@ def project_practice_case_contract(
     }
 
 
-def _approved_scenarios(cur, context: dict[str, str]) -> list[dict[str, Any]]:
-    cur.execute(
-        "SELECT id,content_kind,version,content_sha256,content_json,age_bands_json,source_provenance_json "
-        "FROM sunday_school_ai_formation_content "
-        "WHERE batch_id='10' AND content_kind IN ('scenario-runtime-scenarios.seed','cases','practice-case') "
-        "AND review_status='approved' AND published_at IS NOT NULL AND retired_at IS NULL "
-        "ORDER BY published_at DESC,version DESC"
-    )
-    audiences = {_SCENARIO_AUDIENCE[context["age_band"]], context.get("role", "learner")}
-    results: list[dict[str, Any]] = []
-    for row in cur.fetchall():
-        if _qualification_blocked(row["id"], row["source_provenance_json"]):
+def _practice_case_visible_to(source: dict[str, Any], age_bands: list[str], context: dict[str, str]) -> bool:
+    return _scenario_visible_to(age_bands, source.get("audience"), context)
+
+
+def _scenario_visible_to(age_bands: list[str], audience: list[str] | None, context: dict[str, str]) -> bool:
+    age_band = context["age_band"]
+    if age_band not in age_bands:
+        return False
+    audiences = {_SCENARIO_AUDIENCE[age_band], context.get("role", "learner")}
+    return audience is None or not audiences.isdisjoint(audience)
+
+
+def _case_publication_allowed(content: dict[str, Any], content_id: str, version: str) -> bool:
+    if content["batch_id"] != "10" or content["content_kind"] not in _PRACTICE_CASE_KINDS:
+        return True
+    payload = content["content_json"]
+    digest = content["content_sha256"]
+    if sha256_text(canonical_json(payload)) != digest:
+        return False
+    try:
+        project_practice_case_contract(
+            payload, content_id=content_id, content_version=version, content_sha256=digest,
+        )
+    except HTTPException:
+        return False
+    return True
+
+
+_ScenarioOffer = tuple[dict[str, Any], list[str], list[str] | None]
+
+
+def _scenario_age_bands(row: dict[str, Any]) -> list[str]:
+    age_bands = row["age_bands_json"]
+    if not isinstance(age_bands, list) or any(
+        not isinstance(age, str) or age not in _SCENARIO_AUDIENCE for age in age_bands
+    ):
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+    return age_bands
+
+
+def _scenario_offers(row: dict[str, Any], age_bands: list[str]) -> list[_ScenarioOffer]:
+    source = row["content_json"]
+    if row["content_sha256"] != sha256_text(canonical_json(source)):
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+    if row["content_kind"] in _PRACTICE_CASE_KINDS:
+        projected = project_practice_case_contract(
+            source,
+            content_id=row["id"],
+            content_version=row["version"],
+            content_sha256=row["content_sha256"],
+        )
+        return [(projected, age_bands, source.get("audience"))]
+    if not isinstance(source, dict) or not isinstance(source.get("scenarios"), list):
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+    results: list[_ScenarioOffer] = []
+    for scenario in source["scenarios"]:
+        if not isinstance(scenario, dict):
             raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-        age_bands = row["age_bands_json"]
-        if not isinstance(age_bands, list) or any(
-            not isinstance(age, str) or age not in get_args(LearnerContextV1.model_fields["age_band"].annotation)
-            for age in age_bands
-        ):
-            raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-        source = row["content_json"]
-        if row["content_kind"] in {"cases", "practice-case"}:
-            if row["content_sha256"] != sha256_text(canonical_json(source)):
+        for field in ("id", "title", "trigger", "formation_tension"):
+            if not isinstance(scenario.get(field), str):
                 raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-            projected = project_practice_case_contract(
-                source,
-                content_id=row["id"],
-                content_version=row["version"],
-                content_sha256=row["content_sha256"],
-                allow_draft_source=False,
-            )
-            case_audiences = (
-                set(source["audience"])
-                if isinstance(source, dict) and "audience" in source
-                else {_SCENARIO_AUDIENCE[age] for age in age_bands}
-            )
-            if context["age_band"] in age_bands and audiences.intersection(case_audiences):
-                results.append(projected)
-            continue
-        if not isinstance(source, dict) or not isinstance(source.get("scenarios"), list):
-            raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-        for scenario in source["scenarios"]:
-            if not isinstance(scenario, dict):
+        for field in ("audience", "safe_outcomes"):
+            values = scenario.get(field)
+            if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
                 raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-            for field in ("id", "title", "trigger", "formation_tension"):
-                if not isinstance(scenario.get(field), str):
-                    raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-            for field in ("audience", "safe_outcomes"):
-                values = scenario.get(field)
-                if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
-                    raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-            if context["age_band"] in age_bands and audiences.intersection(scenario.get("audience", [])):
-                results.append({
-                    "id": scenario["id"], "title": scenario["title"], "trigger": scenario["trigger"],
-                    "formationTension": scenario["formation_tension"], "safeOutcomes": scenario["safe_outcomes"],
-                    "contentId": row["id"], "contentVersion": row["version"], "contentSha256": row["content_sha256"],
-                })
+        results.append(({
+            "id": scenario["id"], "title": scenario["title"], "trigger": scenario["trigger"],
+            "formationTension": scenario["formation_tension"], "safeOutcomes": scenario["safe_outcomes"],
+            "contentId": row["id"], "contentVersion": row["version"], "contentSha256": row["content_sha256"],
+        }, age_bands, scenario["audience"]))
     return results
 
 
-@router.get("/scenarios")
+def _released_scenario_offers(
+    cur, *, replacing: tuple[str, str, str] | None = None, learner_context: dict[str, str] | None = None,
+) -> list[_ScenarioOffer]:
+    cur.execute(
+        "SELECT id,batch_id,content_kind,version,content_sha256,content_json,age_bands_json,source_provenance_json "
+        + _PUBLICATION_REVIEW_METADATA
+        + _RELEASED_PRACTICE_CASE_PEERS
+        + "FROM sunday_school_ai_formation_content c "
+        "WHERE batch_id='10' AND content_kind = ANY(%s) "
+        "AND review_status='approved' AND published_at IS NOT NULL AND retired_at IS NULL "
+        "ORDER BY published_at DESC,version DESC",
+        (sorted(_PRACTICE_CASE_KINDS), sorted(_SCENARIO_CONTENT_KINDS)),
+    )
+    results: list[_ScenarioOffer] = []
+    visible_rows: list[dict[str, Any]] = []
+    for row in cur.fetchall():
+        practice_case = row["content_kind"] in _PRACTICE_CASE_KINDS
+        if replacing and row["id"] == replacing[0] and (
+            row["version"] == replacing[1] or (practice_case and replacing[2] in _PRACTICE_CASE_KINDS)
+        ):
+            continue
+        if _qualification_blocked(row["id"], row["source_provenance_json"]):
+            raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+        age_bands = _scenario_age_bands(row)
+        if practice_case and not _is_current_released_practice_case(row["version"], row["released_peer_versions"]):
+            continue
+        offers = _scenario_offers(row, age_bands)
+        if learner_context is not None:
+            offers = [entry for entry in offers if _scenario_visible_to(entry[1], entry[2], learner_context)]
+            if offers:
+                visible_rows.append(row)
+        results.extend(offers)
+    if learner_context is None:
+        return results
+    current = _publication_approvals_current(cur, visible_rows)
+    return [entry for entry in results if (entry[0]["contentId"], entry[0]["contentVersion"]) in current]
+
+
+def _lock_scenario_release_ids(cur, scenario_ids: list[str], *, exclusive: bool) -> None:
+    lock_function = (
+        "pg_catalog.pg_try_advisory_xact_lock" if exclusive else "pg_catalog.pg_try_advisory_xact_lock_shared"
+    )
+    cur.execute(
+        "SELECT pg_catalog.current_setting('transaction_isolation') AS isolation, "
+        "pg_catalog.bool_and(" + lock_function + "(pg_catalog.hashtextextended("
+        "pg_catalog.jsonb_build_array('btps:scenario-identity-publication:v1', "
+        "'sunday_school_ai_formation_content'::regclass::oid, scenario_id)::text, 0))) AS acquired "
+        "FROM pg_catalog.unnest(%s::text[]) AS ids(scenario_id)",
+        (scenario_ids,),
+    )
+    lock = cur.fetchone()
+    if lock["isolation"] != "read committed":
+        raise HTTPException(status_code=409, detail="Scenario identity publication requires READ COMMITTED isolation")
+    if not lock["acquired"]:
+        raise HTTPException(status_code=409, detail="Scenario identity publication is being changed")
+
+
+def _require_scenario_publication_identity(
+    cur, content_id: str, version: str, content: dict[str, Any], *, exclusive: bool,
+) -> None:
+    candidate = dict(content, id=content_id, version=version)
+    proposed = _scenario_offers(candidate, _scenario_age_bands(candidate))
+    scenario_ids = {item["id"] for item, _, _ in proposed}
+    if not scenario_ids:
+        return
+    _lock_scenario_release_ids(cur, sorted(scenario_ids), exclusive=exclusive)
+    # Read committed peers in a new statement once competing releases are fenced.
+    peers = [
+        (item, ages, audience)
+        for item, ages, audience in _released_scenario_offers(cur, replacing=(content_id, version, content["content_kind"]))
+        if item["id"] in scenario_ids
+    ]
+    for age in _SCENARIO_AUDIENCE:
+        for role in get_args(LearnerContextV1.model_fields["role"].annotation):
+            context = {"age_band": age, "role": role}
+            visible = [
+                item["id"] for item, ages, audience in proposed
+                if _scenario_visible_to(ages, audience, context)
+            ]
+            visible_ids = set(visible)
+            if len(visible_ids) != len(visible) or any(
+                item["id"] in visible_ids and _scenario_visible_to(ages, audience, context)
+                for item, ages, audience in peers
+            ):
+                raise HTTPException(status_code=409, detail="Scenario identity overlaps an existing learner publication")
+
+
+def _approved_scenarios(cur, context: dict[str, str]) -> list[dict[str, Any]]:
+    results = [item for item, _, _ in _released_scenario_offers(cur, learner_context=context)]
+    if len({item["id"] for item in results}) != len(results):
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+    return results
+
+
+def _practice_case_source(scenario: dict[str, Any]) -> dict[str, str] | None:
+    if "caseContract" not in scenario:
+        return None
+    return {"content_id": scenario["contentId"], "content_sha256": scenario["contentSha256"]}
+
+
+def _lock_scenario_publication(cur, scenario: dict[str, Any]) -> datetime:
+    practice_case = "caseContract" in scenario
+    content_kinds = sorted(_PRACTICE_CASE_KINDS) if practice_case else [_LEGACY_SCENARIO_SEED_KIND]
+    if practice_case:
+        _lock_practice_case_release(cur, scenario["contentId"], exclusive=False)
+    try:
+        cur.execute(
+            "SELECT published_at,content_json,version "
+            + _RELEASED_PRACTICE_CASE_PEERS
+            + "FROM sunday_school_ai_formation_content c "
+            "WHERE id=%s AND version=%s AND content_sha256=%s AND batch_id='10' "
+            "AND content_kind = ANY(%s) AND review_status='approved' "
+            "AND published_at IS NOT NULL AND retired_at IS NULL FOR SHARE OF c NOWAIT",
+            (sorted(_PRACTICE_CASE_KINDS), scenario["contentId"], scenario["contentVersion"],
+             scenario["contentSha256"], content_kinds),
+        )
+    except LockNotAvailable as conflict:
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE) from conflict
+    latest = cur.fetchone()
+    if not latest or sha256_text(canonical_json(latest["content_json"])) != scenario["contentSha256"]:
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+    if practice_case and not _is_current_released_practice_case(latest["version"], latest["released_peer_versions"]):
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+    return latest["published_at"]
+
+
+def _scenario_start_replay(
+    existing: dict[str, Any] | None, *, payload_hash: str, published_at: datetime,
+) -> dict[str, Any] | None:
+    replay = _idempotent_replay(existing, payload_hash=payload_hash, record_type="scenario_session")
+    if replay and replay["created_at"] < published_at:
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+    return replay
+
+
+@router.get("/scenarios", dependencies=[Depends(_no_store_learner_response)])
 def list_scenarios(request: Request) -> dict[str, Any]:
     _require_enabled()
     user = _user(request)
@@ -872,7 +1143,7 @@ def list_scenarios(request: Request) -> dict[str, Any]:
         _release(conn)
 
 
-@router.post("/scenarios/sessions", status_code=201)
+@router.post("/scenarios/sessions", status_code=201, dependencies=[Depends(_no_store_learner_response)])
 def start_scenario_session(body: ScenarioStartRequest, request: Request) -> dict[str, Any]:
     _require_enabled()
     user = _user(request)
@@ -887,10 +1158,18 @@ def start_scenario_session(body: ScenarioStartRequest, request: Request) -> dict
             scenario = next((item for item in _approved_scenarios(cur, context) if item["id"] == body.scenario_id), None)
             if not scenario:
                 raise HTTPException(status_code=404, detail="Approved age-appropriate scenario not found")
-            payload = ScenarioSessionV1(
-                scenario_id=scenario["id"], scenario_version=scenario["contentVersion"],
-                current_node_id="opening", choice_ids=[], status="active",
-            ).model_dump(mode="json")
+            published_at = _lock_scenario_publication(cur, scenario)
+            opening: dict[str, Any] = {
+                "scenario_id": scenario["id"],
+                "scenario_version": scenario["contentVersion"],
+                "current_node_id": "opening",
+                "status": "active",
+            }
+            source = _practice_case_source(scenario)
+            if source is not None:
+                opening["practice_case_source"] = source
+            model = PracticeCaseSessionV1 if source is not None else ScenarioSessionV1
+            payload = model.model_validate(opening).model_dump(mode="json")
             canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             payload_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
             lookup_sql = (
@@ -900,15 +1179,17 @@ def start_scenario_session(body: ScenarioStartRequest, request: Request) -> dict
             )
             lookup_params = (tenant_id, email, body.idempotency_key)
             cur.execute(lookup_sql, lookup_params)
-            replay = _idempotent_replay(cur.fetchone(), payload_hash=payload_hash, record_type="scenario_session")
+            replay = _scenario_start_replay(cur.fetchone(), payload_hash=payload_hash, published_at=published_at)
             if replay:
                 conn.commit()
                 return {"ok": True, "session": replay, "scenario": scenario, "choices": _SCENARIO_CHOICES, "idempotentReplay": True}
             session_id = str(uuid.uuid4())
             cur.execute(
                 "INSERT INTO sunday_school_ai_formation_records"
-                "(id,tenant_id,email,batch_id,record_type,schema_version,payload_json,payload_hash,status,revision,idempotency_key,retention_until) "
-                "VALUES(%s,%s,%s,'10','scenario_session','1.0.0',%s,%s,'active',1,%s,NOW()+(%s * INTERVAL '1 day')) "
+                "(id,tenant_id,email,batch_id,record_type,schema_version,payload_json,payload_hash,status,revision,"
+                "idempotency_key,retention_until,created_at,updated_at) "
+                "VALUES(%s,%s,%s,'10','scenario_session','1.0.0',%s,%s,'active',1,%s,NOW()+(%s * INTERVAL '1 day'),"
+                "statement_timestamp(),statement_timestamp()) "
                 "ON CONFLICT (tenant_id,email,idempotency_key) DO NOTHING "
                 "RETURNING id,payload_json,status,revision,created_at,retention_until",
                 (session_id, tenant_id, email, Json(payload), payload_hash, body.idempotency_key, body.retention_days),
@@ -916,7 +1197,7 @@ def start_scenario_session(body: ScenarioStartRequest, request: Request) -> dict
             inserted = cur.fetchone()
             if inserted is None:
                 cur.execute(lookup_sql, lookup_params)
-                replay = _idempotent_replay(cur.fetchone(), payload_hash=payload_hash, record_type="scenario_session")
+                replay = _scenario_start_replay(cur.fetchone(), payload_hash=payload_hash, published_at=published_at)
                 if replay is None:
                     raise HTTPException(status_code=409, detail="Idempotency key is unavailable")
                 conn.commit()
@@ -935,7 +1216,7 @@ def start_scenario_session(body: ScenarioStartRequest, request: Request) -> dict
         _release(conn)
 
 
-@router.post("/scenarios/sessions/{session_id}/choices")
+@router.post("/scenarios/sessions/{session_id}/choices", dependencies=[Depends(_no_store_learner_response)])
 def choose_scenario_path(session_id: uuid.UUID, body: ScenarioChoiceRequest, request: Request) -> dict[str, Any]:
     _require_enabled()
     user = _user(request)
@@ -946,7 +1227,7 @@ def choose_scenario_path(session_id: uuid.UUID, body: ScenarioChoiceRequest, req
             _owner(cur, email)
             _lock_learner_context(cur, tenant_id, email, exclusive=False)
             cur.execute(
-                "SELECT payload_json,status,revision,batch_id FROM sunday_school_ai_formation_records "
+                "SELECT payload_json,status,revision,batch_id,created_at FROM sunday_school_ai_formation_records "
                 "WHERE id=%s AND tenant_id=%s AND email=%s AND record_type='scenario_session' "
                 "AND deleted_at IS NULL FOR UPDATE",
                 (str(session_id), tenant_id, email),
@@ -975,23 +1256,29 @@ def choose_scenario_path(session_id: uuid.UUID, body: ScenarioChoiceRequest, req
                 status = "paused"
                 payload["status"] = "safety_interrupted"
             try:
-                normalized = ScenarioSessionV1.model_validate(payload).model_dump(mode="json")
+                model = PracticeCaseSessionV1 if "practice_case_source" in payload else ScenarioSessionV1
+                normalized = model.model_validate(payload).model_dump(mode="json")
             except ValidationError as invalid:
                 raise HTTPException(status_code=409, detail="Stored scenario history cannot accept this choice") from invalid
             if current["batch_id"] == "10" and body.choice not in {"skip", "safety_interrupt"}:
                 context = _saved_learner_context(cur, tenant_id, email)
                 if context is None:
                     raise HTTPException(status_code=409, detail="Saved learner context is required before scenarios")
+                source = normalized.get("practice_case_source")
                 try:
-                    eligible = any(
-                        item["id"] == normalized["scenario_id"]
+                    eligible = next((
+                        item for item in _approved_scenarios(cur, context)
+                        if item["id"] == normalized["scenario_id"]
                         and item["contentVersion"] == normalized["scenario_version"]
-                        for item in _approved_scenarios(cur, context)
-                    )
+                        and _practice_case_source(item) == source
+                    ), None)
                 except (AttributeError, KeyError, TypeError, ValueError) as invalid_source:
-                    raise HTTPException(status_code=409, detail="Scenario is no longer available for this learner") from invalid_source
-                if not eligible:
-                    raise HTTPException(status_code=409, detail="Scenario is no longer available for this learner")
+                    raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE) from invalid_source
+                if eligible is None:
+                    raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+                published_at = _lock_scenario_publication(cur, eligible)
+                if current["created_at"] < published_at:
+                    raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
             canonical = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             cur.execute(
                 "UPDATE sunday_school_ai_formation_records SET payload_json=%s,payload_hash=%s,status=%s,"
@@ -1056,6 +1343,8 @@ def content_version_detail(content_id: str, version: str, request: Request) -> d
             content = cur.fetchone()
             if not content:
                 raise HTTPException(status_code=404, detail="Content version not found")
+            if sha256_text(canonical_json(content["content_json"])) != content["content_sha256"]:
+                raise HTTPException(status_code=409, detail="Stored content payload integrity requires correction")
             if _review_has_event_seq(cur):
                 cur.execute(
                     "SELECT id,reviewer_email,reviewer_role,decision,content_sha256,reason_codes_json,note,created_at,event_seq "
@@ -1128,9 +1417,10 @@ def _validated_required_roles(stored_roles: Any) -> list[str]:
 
 
 def _effective_approvals(
-    cur: RealDictCursor, reviews: list[dict[str, Any]], required: set[str], author: Any
+    cur: RealDictCursor, reviews: list[dict[str, Any]], required: set[str], author: Any,
+    *, check_admin: Callable[..., bool] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    checker = _state.get("is_admin")
+    checker = check_admin if check_admin is not None else _state.get("is_admin")
     normalized_author = author.strip().casefold() if isinstance(author, str) else ""
     candidate_approvals: dict[str, dict[str, Any]] = {}
     for row in reviews:
@@ -1196,8 +1486,12 @@ def _latest_reviews_state(
             "ORDER BY reviewer_role,created_at DESC,id DESC",
             (content_id, version, content_sha256),
         )
+    return _latest_review_decisions(cur.fetchall())
+
+
+def _latest_review_decisions(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], set[str]]:
     grouped: dict[str, list[dict[str, Any]]] = {}
-    for raw in cur.fetchall():
+    for raw in rows:
         row = dict(raw)
         grouped.setdefault(str(row["reviewer_role"]), []).append(row)
     latest: list[dict[str, Any]] = []
@@ -1223,6 +1517,56 @@ def _latest_reviews_state(
     return latest, ambiguous_roles
 
 
+def _publication_approvals_current(cur, rows: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    # Releases without a review ledger retain the pre-governance import behavior.
+    allowed = {(row["id"], row["version"]) for row in rows if not row["has_review_history"]}
+    governed = [row for row in rows if row["has_review_history"]]
+    if not governed:
+        return allowed
+
+    sequence = "r.event_seq" if _review_has_event_seq(cur) else "NULL::bigint AS event_seq"
+    cur.execute(
+        "SELECT r.content_id,r.content_version,r.id,r.reviewer_role,r.reviewer_email,r.decision,"
+        "r.created_at,r.reason_codes_json," + sequence + " "
+        "FROM unnest(%s::text[],%s::text[],%s::text[]) AS target(content_id,version,digest) "
+        "JOIN sunday_school_ai_formation_content_reviews r ON r.content_id=target.content_id "
+        "AND r.content_version=target.version AND r.content_sha256=target.digest "
+        "ORDER BY r.content_id,r.content_version,r.reviewer_role,event_seq DESC NULLS LAST,r.created_at DESC,r.id DESC",
+        ([row["id"] for row in governed], [row["version"] for row in governed], [row["content_sha256"] for row in governed]),
+    )
+    reviews_by_version: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for review in cur.fetchall():
+        key = (review["content_id"], review["content_version"])
+        reviews_by_version.setdefault(key, []).append(review)
+
+    authority_by_email: dict[str, bool] = {}
+    checker = _state.get("is_admin")
+
+    def current_admin(email: str, *, cursor: RealDictCursor) -> bool:
+        if email not in authority_by_email:
+            try:
+                authority_by_email[email] = bool(checker and checker(email, cursor=cursor))
+            except LockNotAvailable as conflict:
+                raise HTTPException(status_code=409, detail="Reviewer authority is being changed") from conflict
+        return authority_by_email[email]
+
+    for row in governed:
+        key = (row["id"], row["version"])
+        try:
+            required = set(_validated_required_roles(row["required_reviews_json"]))
+        except HTTPException:
+            continue
+        if not set(required_reviews(row["batch_id"])).issubset(required):
+            continue
+        latest, ambiguous = _latest_review_decisions(reviews_by_version.get(key, []))
+        if ambiguous or any(review["decision"] in {"reject", "request_changes"} for review in latest):
+            continue
+        approvals = _effective_approvals(cur, latest, required, row["created_by"], check_admin=current_admin)
+        if required.issubset(approvals):
+            allowed.add(key)
+    return allowed
+
+
 def _latest_reviews(cur, content_id: str, version: str, content_sha256: str) -> list[dict[str, Any]]:
     latest, ambiguous_roles = _latest_reviews_state(cur, content_id, version, content_sha256)
     if ambiguous_roles:
@@ -1240,9 +1584,12 @@ def review_content(content_id: str, version: str, body: ContentReviewCreate, req
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Content review requires an explicit database transaction")
             _require_current_admin(cur, reviewer["email"])
             cur.execute(
-                "SELECT batch_id,content_sha256,required_reviews_json,created_by,published_at,source_provenance_json FROM sunday_school_ai_formation_content "
+                "SELECT batch_id,content_kind,content_sha256,content_json,required_reviews_json,created_by,"
+                "published_at,age_bands_json,source_provenance_json FROM sunday_school_ai_formation_content "
                 "WHERE id=%s AND version=%s FOR UPDATE NOWAIT",
                 (content_id, version),
             )
@@ -1251,6 +1598,8 @@ def review_content(content_id: str, version: str, body: ContentReviewCreate, req
                 raise HTTPException(status_code=404, detail="Content version not found")
             if content["content_sha256"] != body.content_sha256:
                 raise HTTPException(status_code=409, detail="Content hash changed; review is stale")
+            if sha256_text(canonical_json(content["content_json"])) != body.content_sha256:
+                raise HTTPException(status_code=409, detail="Stored content payload integrity requires correction")
             stored_roles = _validated_required_roles(content["required_reviews_json"])
             if reviewer["email"].strip().casefold() == str(content["created_by"]).strip().casefold():
                 raise HTTPException(status_code=409, detail="Author cannot review the same content version")
@@ -1299,6 +1648,13 @@ def review_content(content_id: str, version: str, body: ContentReviewCreate, req
                 if (reviews or ambiguous_roles)
                 else "theology_review"
             )
+            publishable = (
+                status == "approved"
+                and not _qualification_blocked(content_id, content["source_provenance_json"])
+                and _case_publication_allowed(content, content_id, version)
+            )
+            if publishable and content["batch_id"] == "10" and content["content_kind"] in _SCENARIO_CONTENT_KINDS:
+                publishable = _scenario_can_publish_after_review(cur, content_id, version, content)
             cur.execute(
                 "WITH review_clock AS MATERIALIZED (SELECT clock_timestamp() AS changed_at) "
                 "UPDATE sunday_school_ai_formation_content SET review_status=%s,"
@@ -1327,7 +1683,7 @@ def review_content(content_id: str, version: str, body: ContentReviewCreate, req
             "ok": True,
             "reviewId": review_id,
             "reviewStatus": status,
-            "publishable": status == "approved" and not _qualification_blocked(content_id, content["source_provenance_json"]),
+            "publishable": publishable,
         }
     except LockNotAvailable as conflict:
         conn.rollback()
@@ -1349,11 +1705,14 @@ def publish_content(content_id: str, version: str, body: ContentPublicationReque
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Content publication requires an explicit database transaction")
             checker = _state.get("is_admin")
             if not checker or not checker(publisher["email"], cursor=cur):
                 raise HTTPException(status_code=403, detail="Current publisher permission is required")
             cur.execute(
-                "SELECT content_sha256,review_status,required_reviews_json,created_by,batch_id,content_json,source_provenance_json "
+                "SELECT content_sha256,review_status,required_reviews_json,created_by,batch_id,content_kind,"
+                "content_json,age_bands_json,source_provenance_json "
                 "FROM sunday_school_ai_formation_content "
                 "WHERE id=%s AND version=%s FOR UPDATE NOWAIT",
                 (content_id, version),
@@ -1385,10 +1744,19 @@ def publish_content(content_id: str, version: str, body: ContentPublicationReque
                 or publisher["email"].strip().casefold() == str(content["created_by"]).strip().casefold()
             ):
                 raise HTTPException(status_code=409, detail="Publisher must be separate from author and reviewers")
+            if not _case_publication_allowed(content, content_id, version):
+                raise HTTPException(status_code=409, detail="Practice case is not eligible for learner publication")
+            if content["batch_id"] == "10" and content["content_kind"] in _PRACTICE_CASE_KINDS:
+                _require_practice_case_publication_head(cur, content_id, version)
+            scenario_publication = content["batch_id"] == "10" and content["content_kind"] in _SCENARIO_CONTENT_KINDS
+            if scenario_publication:
+                _require_scenario_publication_identity(cur, content_id, version, content, exclusive=True)
             cur.execute(
-                "UPDATE sunday_school_ai_formation_content SET published_at=NOW(),retired_at=NULL,updated_at=NOW() "
+                "UPDATE sunday_school_ai_formation_content SET published_at=CASE WHEN %s THEN "
+                "COALESCE(CASE WHEN retired_at IS NULL THEN published_at END,clock_timestamp()) ELSE NOW() END,"
+                "retired_at=NULL,updated_at=NOW() "
                 "WHERE id=%s AND version=%s RETURNING published_at",
-                (content_id, version),
+                (scenario_publication, content_id, version),
             )
             published_at = cur.fetchone()["published_at"]
             _write_audit(
@@ -1413,6 +1781,8 @@ def retire_content(content_id: str, version: str, request: Request) -> dict[str,
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Content retirement requires an explicit database transaction")
             _require_current_admin(cur, admin["email"])
             cur.execute(
                 "SELECT id FROM sunday_school_ai_formation_content WHERE id=%s AND version=%s "
@@ -1504,6 +1874,8 @@ def add_release_evidence(body: ReleaseEvidenceV1, request: Request) -> dict[str,
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Release evidence recording requires an explicit database transaction")
             _require_current_admin(cur, admin["email"])
             cur.execute(
                 "INSERT INTO sunday_school_ai_formation_release_evidence"
@@ -1541,6 +1913,8 @@ def create_release_decision(body: ReleaseDecisionCreate, request: Request) -> di
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Release decision recording requires an explicit database transaction")
             _require_current_admin(cur, admin["email"])
             cur.execute(
                 "SELECT artifact_id,artifact_version,environment,artifact_sha256,gate,result,command,exit_code,executed_at,human_reviewer "
@@ -1612,6 +1986,8 @@ def purge_expired_records(request: Request) -> dict[str, Any]:
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Retention purge requires an explicit database transaction")
             _require_current_admin(cur, admin["email"])
             _require_retention_purge_db_authority(cur)
             cur.execute(
@@ -1685,6 +2061,8 @@ def sync_and_precheck_work_orders(body: WorkOrderSyncBatchRequest, request: Requ
         processed = 0
         flagged = 0
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Work-order sync requires an explicit database transaction")
             _require_current_admin(cur, admin["email"])
             for item in body.items:
                 if len(item.roles) != len(set(item.roles)):
@@ -1725,7 +2103,9 @@ def sync_and_precheck_work_orders(body: WorkOrderSyncBatchRequest, request: Requ
                         "ai_precheck_status=EXCLUDED.ai_precheck_status,"
                         "ai_precheck_flags_json=EXCLUDED.ai_precheck_flags_json,"
                         "ai_precheck_sha256=EXCLUDED.ai_precheck_sha256,"
-                        "ai_precheck_ran_at=NOW(),updated_at=NOW()",
+                        "ai_precheck_ran_at=NOW(),updated_at=NOW() "
+                        "WHERE sunday_school_ai_formation_review_work_orders.content_sha256=EXCLUDED.content_sha256 "
+                        "RETURNING slot_id",
                         (
                             slot_id,
                             item.asset_kind,
@@ -1741,6 +2121,9 @@ def sync_and_precheck_work_orders(body: WorkOrderSyncBatchRequest, request: Requ
                             packet["ai_precheck_sha256"],
                         ),
                     )
+                    persisted = cur.fetchone()
+                    if not persisted or persisted["slot_id"] != slot_id:
+                        raise HTTPException(status_code=409, detail="Existing work-order slot has a different content_sha256")
                     processed += 1
                     if packet["ai_precheck_status"] == "ADVISORY_RISK_FLAGGED":
                         flagged += 1
@@ -1841,14 +2224,29 @@ def assign_review_work_order(slot_id: str, body: WorkOrderAssignRequest, request
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             _require_current_admin(cur, admin["email"])
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Reviewer assignment requires an explicit database transaction")
             cur.execute(
-                "SELECT slot_id,required_role,assignment_status,content_id,content_version "
+                "SELECT slot_id,asset_kind,asset_id,required_role,assignment_status,content_id,content_version "
                 "FROM sunday_school_ai_formation_review_work_orders WHERE slot_id=%s FOR UPDATE NOWAIT",
                 (slot_id,),
             )
             wo = cur.fetchone()
             if not wo:
                 raise HTTPException(status_code=404, detail="Work-order slot not found")
+            cur.execute(
+                "SELECT pg_catalog.current_setting('transaction_isolation') AS isolation, "
+                "pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended("
+                "pg_catalog.jsonb_build_array('btps:work-order-assignment:v1',"
+                "'sunday_school_ai_formation_review_work_orders'::regclass::oid,"
+                "%s::text,%s::text,%s::text)::text,0)) AS acquired",
+                (wo["asset_kind"], wo["asset_id"], wo["content_version"]),
+            )
+            assignment_lock = cur.fetchone()
+            if assignment_lock["isolation"] != "read committed":
+                raise HTTPException(status_code=409, detail="Reviewer assignment requires READ COMMITTED isolation")
+            if not assignment_lock["acquired"]:
+                raise HTTPException(status_code=409, detail="Asset reviewer assignments are being changed")
             if wo["assignment_status"] not in {"PENDING_UNASSIGNED", "REVOKED_REOPENED", "ASSIGNED"}:
                 raise HTTPException(status_code=409, detail="Completed work-order slot cannot be reassigned without reopening")
             role = wo["required_role"]
@@ -1900,6 +2298,8 @@ def bind_review_work_order(slot_id: str, body: WorkOrderBindReviewRequest, reque
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Work-order review binding requires an explicit database transaction")
             _require_current_admin(cur, actor["email"])
             cur.execute(
                 "SELECT slot_id,content_id,content_version,content_sha256,required_role,"
@@ -1916,12 +2316,11 @@ def bind_review_work_order(slot_id: str, body: WorkOrderBindReviewRequest, reque
                 raise HTTPException(status_code=409, detail="Assigned reviewer authority has expired")
 
             cur.execute(
-                "SELECT created_by FROM sunday_school_ai_formation_content WHERE id=%s AND version=%s "
-                "FOR SHARE NOWAIT",
+                "SELECT created_by,content_sha256,content_json FROM sunday_school_ai_formation_content "
+                "WHERE id=%s AND version=%s FOR SHARE NOWAIT",
                 (wo["content_id"], wo["content_version"]),
             )
             c_row = cur.fetchone()
-            content_author = c_row["created_by"] if c_row else ""
 
             cur.execute(
                 "SELECT id,content_id,content_version,content_sha256,reviewer_email,reviewer_role,"
@@ -1942,6 +2341,14 @@ def bind_review_work_order(slot_id: str, body: WorkOrderBindReviewRequest, reque
                 or rev["reviewer_email"].strip().casefold() != wo["assigned_reviewer"].strip().casefold()
             ):
                 raise HTTPException(status_code=409, detail="Human review does not match work-order identity/hash/role/assignee")
+
+            if (
+                not c_row
+                or c_row["content_sha256"] != wo["content_sha256"]
+                or sha256_text(canonical_json(c_row["content_json"])) != wo["content_sha256"]
+            ):
+                raise HTTPException(status_code=409, detail="Work-order content integrity requires correction")
+            content_author = c_row["created_by"]
 
             latest_rows = _latest_reviews(cur, wo["content_id"], wo["content_version"], wo["content_sha256"])
             role_latest = next((r for r in latest_rows if r["reviewer_role"] == wo["required_role"]), None)
@@ -2010,6 +2417,8 @@ def create_blind_protocol(body: BlindProtocolCreateRequest, request: Request) ->
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Blind protocol creation requires an explicit database transaction")
             _require_current_admin(cur, admin["email"])
             cur.execute(
                 "INSERT INTO sunday_school_ai_formation_blind_protocols"
@@ -2026,13 +2435,15 @@ def create_blind_protocol(body: BlindProtocolCreateRequest, request: Request) ->
                     admin["email"].strip(),
                 ),
             )
-            for s in slots:
-                cur.execute(
-                    "INSERT INTO sunday_school_ai_formation_blind_slots"
-                    "(protocol_id,slot_id,topic_id,focus,stratum,sample_id,slot_status) "
-                    "VALUES(%s,%s,%s,%s,%s,%s,'NOT_AUTHORED')",
-                    (body.protocol_id, s["slot_id"], s["topic_id"], s["focus"], s["stratum"], s["sample_id"]),
-                )
+            execute_values(
+                cur,
+                "INSERT INTO sunday_school_ai_formation_blind_slots"
+                "(protocol_id,slot_id,topic_id,focus,stratum,sample_id,slot_status) VALUES %s",
+                [(body.protocol_id, s["slot_id"], s["topic_id"], s["focus"], s["stratum"], s["sample_id"])
+                 for s in slots],
+                template="(%s,%s,%s,%s,%s,%s,'NOT_AUTHORED')",
+                page_size=200,
+            )
             _write_audit(
                 cur,
                 actor_email=admin["email"],
@@ -2075,6 +2486,8 @@ def lock_blind_protocol(protocol_id: str, body: BlindProtocolLockRequest, reques
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Blind protocol locking requires an explicit database transaction")
             _require_current_admin(cur, chair["email"])
             cur.execute(
                 "SELECT protocol_id,protocol_creator,committee_status "
@@ -2137,6 +2550,8 @@ def seal_blind_slot(protocol_id: str, slot_id: str, body: BlindSlotSealRequest, 
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Blind slot sealing requires an explicit database transaction")
             _require_current_admin(cur, author["email"])
             cur.execute(
                 "SELECT protocol_creator,committee_status "
@@ -2309,6 +2724,8 @@ def submit_blind_rating(
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Blind rating submission requires an explicit database transaction")
             _require_current_admin(cur, evaluator["email"])
             cur.execute(
                 "SELECT protocol_creator,committee_status "
@@ -2406,6 +2823,8 @@ def adjudicate_blind_slot(
     conn = _connection()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if conn.autocommit:
+                raise HTTPException(status_code=409, detail="Blind adjudication requires an explicit database transaction")
             _require_current_admin(cur, adjudicator["email"])
             cur.execute(
                 "SELECT protocol_creator,committee_status "
