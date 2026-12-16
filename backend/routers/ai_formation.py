@@ -11,7 +11,7 @@ import re
 import uuid
 from typing import Any, get_args
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 import psycopg2
 from psycopg2.errors import LockNotAvailable
 from psycopg2.extras import Json, RealDictCursor, execute_values
@@ -595,7 +595,11 @@ def delete_all_records(request: Request) -> dict[str, Any]:
         _release(conn)
 
 
-@router.get("/content")
+def _no_store_learner_response(response: Response) -> None:
+    response.headers["Cache-Control"] = "no-store"
+
+
+@router.get("/content", dependencies=[Depends(_no_store_learner_response)])
 def approved_content(
     request: Request,
     batch_id: str | None = Query(default=None, pattern=r"^(0[1-9]|1[0-2])$"),
@@ -1119,7 +1123,7 @@ def _scenario_start_replay(
     return replay
 
 
-@router.get("/scenarios")
+@router.get("/scenarios", dependencies=[Depends(_no_store_learner_response)])
 def list_scenarios(request: Request) -> dict[str, Any]:
     _require_enabled()
     user = _user(request)
@@ -1139,7 +1143,7 @@ def list_scenarios(request: Request) -> dict[str, Any]:
         _release(conn)
 
 
-@router.post("/scenarios/sessions", status_code=201)
+@router.post("/scenarios/sessions", status_code=201, dependencies=[Depends(_no_store_learner_response)])
 def start_scenario_session(body: ScenarioStartRequest, request: Request) -> dict[str, Any]:
     _require_enabled()
     user = _user(request)
@@ -1212,7 +1216,7 @@ def start_scenario_session(body: ScenarioStartRequest, request: Request) -> dict
         _release(conn)
 
 
-@router.post("/scenarios/sessions/{session_id}/choices")
+@router.post("/scenarios/sessions/{session_id}/choices", dependencies=[Depends(_no_store_learner_response)])
 def choose_scenario_path(session_id: uuid.UUID, body: ScenarioChoiceRequest, request: Request) -> dict[str, Any]:
     _require_enabled()
     user = _user(request)

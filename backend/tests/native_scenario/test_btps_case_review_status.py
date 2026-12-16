@@ -397,6 +397,67 @@ def _bound_session_image(database, session_id):
         return pid, (record, cur.fetchone()[0])
 
 
+def test_learner_publication_and_session_responses_prevent_http_storage(
+    case_runtime_service, actors, isolated_rate_limits, monkeypatch,
+):
+    client, database, _, _ = case_runtime_service
+    team, (publisher, publisher_headers), learners = actors
+    _configure_env(monkeypatch, team, publisher)
+    email, headers, _ = learners['adult_learner']
+    case_id = 'SYN-HTTP-CACHE-' + uuid.uuid4().hex[:10].upper()
+    scenario_id = case_id.lower()
+    content_id = 'curriculum.batch10.case.' + scenario_id
+    content_path = f'{BASE}/content?batch_id=10'
+    catalog_path = f'{BASE}/scenarios'
+    start_path = f'{catalog_path}/sessions'
+    start_body = {'scenario_id': scenario_id, 'idempotency_key': 'http-cache-' + uuid.uuid4().hex}
+    with _inserted_case_row(database, content_id=content_id, version='1',
+                            payload=_synthetic_approved_case(case_id), review_status='approved', published=True):
+        try:
+            content = client.get(content_path, headers=headers)
+            scenarios = client.get(catalog_path, headers=headers)
+            assert content.status_code == scenarios.status_code == 200
+            assert any(row['id'] == content_id for row in content.json()['content'])
+            assert any(row['id'] == scenario_id for row in scenarios.json()['scenarios'])
+            opened = client.post(start_path, headers=headers, json=start_body)
+            assert opened.status_code == 201, opened.text
+            session = opened.json()['session']
+            replay = client.post(start_path, headers=headers, json=start_body)
+            assert replay.status_code == 201 and replay.json()['idempotentReplay'] is True
+            assert replay.json()['session']['id'] == session['id']
+            chosen = client.post(f"{start_path}/{session['id']}/choices", headers=headers,
+                                 json={'choice': 'observe', 'expected_revision': 1})
+            assert chosen.status_code == 200 and chosen.json()['session']['revision'] == 2
+            pid, persisted = _bound_session_image(database, session['id'])
+            assert pid > 0 and persisted[0][3] == 2 and persisted[1] == 2
+
+            retired = client.post(f'{BASE}/content/{content_id}/versions/1/retire', headers=publisher_headers)
+            assert retired.status_code == 200, retired.text
+            withdrawn_content = client.get(content_path, headers=headers)
+            withdrawn_catalog = client.get(catalog_path, headers=headers)
+            assert withdrawn_content.status_code == withdrawn_catalog.status_code == 200
+            assert all(row['id'] != content_id for row in withdrawn_content.json()['content'])
+            assert all(row['id'] != scenario_id for row in withdrawn_catalog.json()['scenarios'])
+            cache = [r.headers.get('Cache-Control') for r in (
+                content, scenarios, opened, replay, chosen, withdrawn_content, withdrawn_catalog,
+            )]
+            print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+                'label': 'learner_publication_http_storage', 'backend_pid': pid,
+                'headers': cache, 'revision': persisted[0][3], 'scenario_audits': persisted[1],
+            }, sort_keys=True), flush=True)
+            assert cache == ['no-store'] * 7
+        finally:
+            with closing(database()) as conn, conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM sunday_school_ai_formation_audit WHERE resource_id IN "
+                    "(SELECT id::text FROM sunday_school_ai_formation_records WHERE email=%s AND idempotency_key=%s)",
+                    (email, start_body['idempotency_key']),
+                )
+                cur.execute("DELETE FROM sunday_school_ai_formation_records WHERE email=%s AND idempotency_key=%s",
+                            (email, start_body['idempotency_key']))
+                conn.commit()
+
+
 @pytest.mark.parametrize('mode', ['admin_revoked', 'user_banned', 'account_deleting', 'env_role_removed'])
 def test_current_reviewer_revocation_hides_released_case_and_fences_sessions(
     case_runtime_service, actors, isolated_rate_limits, monkeypatch, mode,
