@@ -975,6 +975,8 @@ def _approved_scenarios(cur, context: dict[str, str]) -> list[dict[str, Any]]:
                     "formationTension": scenario["formation_tension"], "safeOutcomes": scenario["safe_outcomes"],
                     "contentId": row["id"], "contentVersion": row["version"], "contentSha256": row["content_sha256"],
                 })
+    if len({item["id"] for item in results}) != len(results):
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
     return results
 
 
