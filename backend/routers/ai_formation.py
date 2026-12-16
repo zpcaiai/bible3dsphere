@@ -678,6 +678,8 @@ _CASE_AUTHORITIES = {
 _CASE_LEARNING_LEVELS = {"L1", "L2", "L3", "L4", "L5", "L6", "L7"}
 _CASE_VARIANTS = {"A", "B", "C"}
 _PRACTICE_CASE_KINDS = {"cases", "practice-case"}
+_LEGACY_SCENARIO_SEED_KIND = "scenario-runtime-scenarios.seed"
+_SCENARIO_CONTENT_KINDS = _PRACTICE_CASE_KINDS | {_LEGACY_SCENARIO_SEED_KIND}
 _SCENARIO_UNAVAILABLE = "Scenario is no longer available for this learner"
 
 
@@ -856,9 +858,10 @@ def _approved_scenarios(cur, context: dict[str, str]) -> list[dict[str, Any]]:
     cur.execute(
         "SELECT id,content_kind,version,content_sha256,content_json,age_bands_json,source_provenance_json "
         "FROM sunday_school_ai_formation_content "
-        "WHERE batch_id='10' AND content_kind IN ('scenario-runtime-scenarios.seed','cases','practice-case') "
+        "WHERE batch_id='10' AND content_kind = ANY(%s) "
         "AND review_status='approved' AND published_at IS NOT NULL AND retired_at IS NULL "
-        "ORDER BY published_at DESC,version DESC"
+        "ORDER BY published_at DESC,version DESC",
+        (sorted(_SCENARIO_CONTENT_KINDS),),
     )
     audiences = {_SCENARIO_AUDIENCE[context["age_band"]], context.get("role", "learner")}
     results: list[dict[str, Any]] = []
@@ -912,9 +915,9 @@ def _practice_case_source(scenario: dict[str, Any]) -> dict[str, str] | None:
     return {"content_id": scenario["contentId"], "content_sha256": scenario["contentSha256"]}
 
 
-def _lock_scenario_publication(cur, scenario: dict[str, Any]) -> datetime | None:
+def _lock_scenario_publication(cur, scenario: dict[str, Any]) -> datetime:
     practice_case = "caseContract" in scenario
-    content_kinds = sorted(_PRACTICE_CASE_KINDS) if practice_case else ["scenario-runtime-scenarios.seed"]
+    content_kinds = sorted(_PRACTICE_CASE_KINDS) if practice_case else [_LEGACY_SCENARIO_SEED_KIND]
     try:
         cur.execute(
             "SELECT published_at,content_json FROM sunday_school_ai_formation_content "
@@ -928,14 +931,14 @@ def _lock_scenario_publication(cur, scenario: dict[str, Any]) -> datetime | None
     latest = cur.fetchone()
     if not latest or sha256_text(canonical_json(latest["content_json"])) != scenario["contentSha256"]:
         raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-    return latest["published_at"] if practice_case else None
+    return latest["published_at"]
 
 
 def _scenario_start_replay(
-    existing: dict[str, Any] | None, *, payload_hash: str, published_at: datetime | None,
+    existing: dict[str, Any] | None, *, payload_hash: str, published_at: datetime,
 ) -> dict[str, Any] | None:
     replay = _idempotent_replay(existing, payload_hash=payload_hash, record_type="scenario_session")
-    if replay and published_at is not None and replay["created_at"] < published_at:
+    if replay and replay["created_at"] < published_at:
         raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
     return replay
 
@@ -1094,7 +1097,7 @@ def choose_scenario_path(session_id: uuid.UUID, body: ScenarioChoiceRequest, req
                 if eligible is None:
                     raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
                 published_at = _lock_scenario_publication(cur, eligible)
-                if published_at is not None and current["created_at"] < published_at:
+                if current["created_at"] < published_at:
                     raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
             canonical = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             cur.execute(
@@ -1506,13 +1509,13 @@ def publish_content(content_id: str, version: str, body: ContentPublicationReque
                 raise HTTPException(status_code=409, detail="Publisher must be separate from author and reviewers")
             if not _case_publication_allowed(content, content_id, version):
                 raise HTTPException(status_code=409, detail="Practice case is not eligible for learner publication")
-            practice_case = content["batch_id"] == "10" and content["content_kind"] in _PRACTICE_CASE_KINDS
+            scenario_publication = content["batch_id"] == "10" and content["content_kind"] in _SCENARIO_CONTENT_KINDS
             cur.execute(
                 "UPDATE sunday_school_ai_formation_content SET published_at=CASE WHEN %s THEN "
                 "COALESCE(CASE WHEN retired_at IS NULL THEN published_at END,clock_timestamp()) ELSE NOW() END,"
                 "retired_at=NULL,updated_at=NOW() "
                 "WHERE id=%s AND version=%s RETURNING published_at",
-                (practice_case, content_id, version),
+                (scenario_publication, content_id, version),
             )
             published_at = cur.fetchone()["published_at"]
             _write_audit(

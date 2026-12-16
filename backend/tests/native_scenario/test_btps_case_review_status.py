@@ -391,10 +391,16 @@ def _bound_session_image(database, session_id):
         return pid, (record, cur.fetchone()[0])
 
 
-@pytest.mark.parametrize('event', ['retirement', 'adverse_review', 'publish_retry', 'publication_lock'])
+@pytest.mark.parametrize('event', [
+    'retirement', 'adverse_review', 'publish_retry', 'publication_lock',
+    'legacy_retirement', 'legacy_adverse_review', 'legacy_publish_retry',
+])
 def test_case_session_tracks_the_current_publication_interval(
     case_runtime_service, actors, isolated_rate_limits, monkeypatch, event,
 ):
+    event_id = event
+    legacy = event.startswith('legacy_')
+    event = event.removeprefix('legacy_')
     client, database, _, _ = case_runtime_service
     team, (publisher, publisher_headers), learners = actors
     _configure_env(monkeypatch, team, publisher)
@@ -402,10 +408,18 @@ def test_case_session_tracks_the_current_publication_interval(
     case_id = 'SYN-INTERVAL-' + uuid.uuid4().hex[:10].upper()
     scenario_id = case_id.lower()
     content_id = 'curriculum.batch10.case.' + scenario_id
-    payload = _synthetic_approved_case(case_id)
+    if legacy:
+        payload = {'scenarios': [{
+            'id': scenario_id, 'title': 'Synthetic legacy scenario', 'trigger': 'Synthetic test only',
+            'formation_tension': 'Synthetic test only', 'safe_outcomes': ['observe'], 'audience': ['adult'],
+        }]}
+    else:
+        payload = _synthetic_approved_case(case_id)
+    content_kind = 'scenario-runtime-scenarios.seed' if legacy else 'practice-case'
     session_ids = []
 
-    with _inserted_case_row(database, content_id=content_id, version='1', payload=payload) as (_, version, digest):
+    with _inserted_case_row(database, content_id=content_id, version='1', content_kind=content_kind,
+                            payload=payload) as (_, version, digest):
         path = f'{BASE}/content/{content_id}/versions/{version}'
         def review(role, decision):
             return client.post(f'{path}/reviews', headers=team[role][1], json={
@@ -469,7 +483,7 @@ def test_case_session_tracks_the_current_publication_interval(
             choice = client.post(choices, headers=headers, json={'choice': 'observe', 'expected_revision': 1})
             pid, after = _bound_session_image(database, sid)
             print('GOV06_CASE_POSTIMAGE ' + json.dumps({
-                'label': 'case_publication_interval_' + event, 'backend_pid': pid, 'sha256': _digest(after),
+                'label': 'case_publication_interval_' + event_id, 'backend_pid': pid, 'sha256': _digest(after),
                 'same_interval': first_publication == current_publication, 'unchanged': after == before,
                 'retry': retry.status_code, 'choice': choice.status_code,
             }, sort_keys=True), flush=True)
