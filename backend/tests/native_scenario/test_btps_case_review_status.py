@@ -634,6 +634,107 @@ def test_older_practice_case_publication_is_rejected(
             assert denied.json()['detail'] == 'A newer or equivalent practice case version has already been released'
 
 
+@pytest.mark.parametrize('mode', ['managed', 'legacy', 'concurrent', 'disjoint'])
+def test_scenario_publication_prevents_visible_identity_collision(
+    case_runtime_service, actors, isolated_rate_limits, monkeypatch, mode,
+):
+    client, database, _, _ = case_runtime_service
+    team, (publisher, headers), learners = actors
+    _configure_env(monkeypatch, team, publisher)
+    case_id = 'SYN-PUBLISH-IDENTITY-' + uuid.uuid4().hex[:10].upper()
+    scenario_id = case_id.lower()
+    primary = 'curriculum.batch10.case.' + scenario_id
+    candidate = 'curriculum.batch10.collision.' + scenario_id
+    kind = 'scenario-runtime-scenarios.seed' if mode == 'legacy' else 'cases'
+    candidate_ages = ('13_15',) if mode == 'disjoint' else ('adult',)
+    payload = _synthetic_approved_case(scenario_id)
+    if mode == 'legacy':
+        payload = {'scenarios': [{
+            'id': scenario_id, 'title': 'Synthetic legacy identity', 'trigger': 'Synthetic governance workflow',
+            'formation_tension': 'Overlapping scenario audience', 'audience': ['adult'], 'safe_outcomes': ['skip'],
+        }]}
+    roles = required_reviews('10')
+
+    def approve(content_id, digest, role):
+        response = client.post(f'{BASE}/content/{content_id}/versions/1/reviews', headers=team[role][1], json={
+            'reviewer_role': role, 'decision': 'approve', 'content_sha256': digest,
+            'reason_codes': REQUIRED_REVIEW_ATTESTATIONS[role],
+        })
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    def image():
+        with closing(database()) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT pg_backend_pid(),c.published_at,c.retired_at,"
+                "(SELECT count(*) FROM sunday_school_ai_formation_audit a WHERE a.resource_id=c.id || '@' || c.version "
+                "AND a.action='content.published') FROM sunday_school_ai_formation_content c WHERE c.id=%s AND c.version='1'",
+                (candidate,),
+            )
+            pid, *row = cur.fetchone()
+            return pid, row
+
+    with (
+        _inserted_case_row(database, content_id=primary, version='1',
+                           payload=_synthetic_approved_case(case_id)) as (_, _, primary_hash),
+        _inserted_case_row(database, content_id=candidate, version='1', content_kind=kind,
+                           age_bands=candidate_ages, payload=payload) as (_, _, candidate_hash),
+    ):
+        for content_id, digest in ((primary, primary_hash), (candidate, candidate_hash)):
+            for role in roles:
+                review = approve(content_id, digest, role)
+            assert review['publishable'] is True
+        primary_version = f'{BASE}/content/{primary}/versions/1'
+        candidate_path = f'{BASE}/content/{candidate}/versions/1/publish'
+        primary_request = (f'{primary_version}/publish',
+                           {'content_sha256': primary_hash, 'reason_code': 'PRIMARY_SCENARIO'})
+        candidate_body = {'content_sha256': candidate_hash, 'reason_code': 'SCENARIO_IDENTITY_CHECK'}
+
+        def publish_candidate():
+            return client.post(candidate_path, headers=headers, json=candidate_body)
+
+        _, before = image()
+        lock_pids = []
+        if mode == 'concurrent':
+            first, second, holder_pid, writer_pid = _overlapping_case_publish(
+                database, client, headers, primary, '1', primary_request, publish_candidate,
+            )
+            lock_pids = [holder_pid, writer_pid]
+        else:
+            first = client.post(primary_request[0], headers=headers, json=primary_request[1])
+            second = publish_candidate()
+        retry = publish_candidate() if mode == 'concurrent' else second
+        pid, after = image()
+        approval = approve(candidate, candidate_hash, roles[-1])
+        print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+            'label': 'scenario_publication_identity_' + mode, 'backend_pid': pid,
+            'statuses': [first.status_code, second.status_code, retry.status_code],
+            'unchanged': after == before, 'published_audits': after[2],
+            'publishable': approval['publishable'], 'review_status': approval['reviewStatus'],
+            'lock_pids': lock_pids,
+        }, sort_keys=True), flush=True)
+        assert first.status_code == 200, first.text
+        assert approval['reviewStatus'] == 'approved'
+        if mode == 'disjoint':
+            assert retry.status_code == 200, retry.text
+            assert after[0] is not None and after[2] == 1 and approval['publishable'] is True
+            for actor, expected in (('adult_learner', primary), ('teen_learner', candidate)):
+                visible = client.get(f'{BASE}/scenarios', headers=learners[actor][1])
+                assert visible.status_code == 200, visible.text
+                assert [s['contentId'] for s in visible.json()['scenarios'] if s['id'] == scenario_id] == [expected]
+        else:
+            assert second.status_code == retry.status_code == 409
+            assert after == before and approval['publishable'] is False
+            assert retry.json()['detail'] == 'Scenario identity overlaps an existing learner publication'
+            if mode == 'concurrent':
+                assert second.json()['detail'] == 'Scenario identity publication is being changed'
+                assert len(set(lock_pids)) == 2 and min(lock_pids) > 0
+            assert client.post(f'{primary_version}/retire', headers=headers).status_code == 200
+            recovered = publish_candidate()
+            assert recovered.status_code == 200, recovered.text
+            assert image()[1][2] == 1
+
+
 @pytest.mark.parametrize('newer_state', ['active', 'retired', 'publishing'])
 def test_practice_case_review_publishability_matches_released_versions(
     case_runtime_service, actors, isolated_rate_limits, monkeypatch, newer_state,

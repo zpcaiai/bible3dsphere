@@ -755,12 +755,16 @@ def _require_practice_case_publication_head(cur, content_id: str, version: str) 
         raise HTTPException(status_code=409, detail="A newer or equivalent practice case version has already been released")
 
 
-def _practice_case_can_publish_after_review(cur, content_id: str, version: str) -> bool:
+def _scenario_can_publish_after_review(cur, content_id: str, version: str, content: dict[str, Any]) -> bool:
     try:
-        _lock_practice_case_release(cur, content_id, exclusive=False)
-        return _practice_case_release_is_current(cur, content_id, version)
+        if content["content_kind"] in _PRACTICE_CASE_KINDS:
+            _lock_practice_case_release(cur, content_id, exclusive=False)
+            if not _practice_case_release_is_current(cur, content_id, version):
+                return False
+        _require_scenario_publication_identity(cur, content_id, version, content, exclusive=False)
     except HTTPException:
         return False
+    return True
 
 
 def project_practice_case_contract(
@@ -896,11 +900,15 @@ def project_practice_case_contract(
 
 
 def _practice_case_visible_to(source: dict[str, Any], age_bands: list[str], context: dict[str, str]) -> bool:
+    return _scenario_visible_to(age_bands, source.get("audience"), context)
+
+
+def _scenario_visible_to(age_bands: list[str], audience: list[str] | None, context: dict[str, str]) -> bool:
     age_band = context["age_band"]
     if age_band not in age_bands:
         return False
     audiences = {_SCENARIO_AUDIENCE[age_band], context.get("role", "learner")}
-    return "audience" not in source or not audiences.isdisjoint(source["audience"])
+    return audience is None or not audiences.isdisjoint(audience)
 
 
 def _case_publication_allowed(content: dict[str, Any], content_id: str, version: str) -> bool:
@@ -919,7 +927,52 @@ def _case_publication_allowed(content: dict[str, Any], content_id: str, version:
     return True
 
 
-def _approved_scenarios(cur, context: dict[str, str]) -> list[dict[str, Any]]:
+_ScenarioOffer = tuple[dict[str, Any], list[str], list[str] | None]
+
+
+def _scenario_age_bands(row: dict[str, Any]) -> list[str]:
+    age_bands = row["age_bands_json"]
+    if not isinstance(age_bands, list) or any(
+        not isinstance(age, str) or age not in _SCENARIO_AUDIENCE for age in age_bands
+    ):
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+    return age_bands
+
+
+def _scenario_offers(row: dict[str, Any], age_bands: list[str]) -> list[_ScenarioOffer]:
+    source = row["content_json"]
+    if row["content_sha256"] != sha256_text(canonical_json(source)):
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+    if row["content_kind"] in _PRACTICE_CASE_KINDS:
+        projected = project_practice_case_contract(
+            source,
+            content_id=row["id"],
+            content_version=row["version"],
+            content_sha256=row["content_sha256"],
+        )
+        return [(projected, age_bands, source.get("audience"))]
+    if not isinstance(source, dict) or not isinstance(source.get("scenarios"), list):
+        raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+    results: list[_ScenarioOffer] = []
+    for scenario in source["scenarios"]:
+        if not isinstance(scenario, dict):
+            raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+        for field in ("id", "title", "trigger", "formation_tension"):
+            if not isinstance(scenario.get(field), str):
+                raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+        for field in ("audience", "safe_outcomes"):
+            values = scenario.get(field)
+            if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
+                raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
+        results.append(({
+            "id": scenario["id"], "title": scenario["title"], "trigger": scenario["trigger"],
+            "formationTension": scenario["formation_tension"], "safeOutcomes": scenario["safe_outcomes"],
+            "contentId": row["id"], "contentVersion": row["version"], "contentSha256": row["content_sha256"],
+        }, age_bands, scenario["audience"]))
+    return results
+
+
+def _released_scenario_offers(cur, *, replacing: tuple[str, str, str] | None = None) -> list[_ScenarioOffer]:
     cur.execute(
         "SELECT id,content_kind,version,content_sha256,content_json,age_bands_json,source_provenance_json "
         + _RELEASED_PRACTICE_CASE_PEERS
@@ -929,52 +982,76 @@ def _approved_scenarios(cur, context: dict[str, str]) -> list[dict[str, Any]]:
         "ORDER BY published_at DESC,version DESC",
         (sorted(_PRACTICE_CASE_KINDS), sorted(_SCENARIO_CONTENT_KINDS)),
     )
-    audiences = {_SCENARIO_AUDIENCE[context["age_band"]], context.get("role", "learner")}
-    results: list[dict[str, Any]] = []
+    results: list[_ScenarioOffer] = []
     for row in cur.fetchall():
+        practice_case = row["content_kind"] in _PRACTICE_CASE_KINDS
+        if replacing and row["id"] == replacing[0] and (
+            row["version"] == replacing[1] or (practice_case and replacing[2] in _PRACTICE_CASE_KINDS)
+        ):
+            continue
         if _qualification_blocked(row["id"], row["source_provenance_json"]):
             raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-        age_bands = row["age_bands_json"]
-        if not isinstance(age_bands, list) or any(
-            not isinstance(age, str) or age not in get_args(LearnerContextV1.model_fields["age_band"].annotation)
-            for age in age_bands
-        ):
-            raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-        practice_case = row["content_kind"] in _PRACTICE_CASE_KINDS
+        age_bands = _scenario_age_bands(row)
         if practice_case and not _is_current_released_practice_case(row["version"], row["released_peer_versions"]):
             continue
-        source = row["content_json"]
-        if row["content_sha256"] != sha256_text(canonical_json(source)):
-            raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-        if practice_case:
-            projected = project_practice_case_contract(
-                source,
-                content_id=row["id"],
-                content_version=row["version"],
-                content_sha256=row["content_sha256"],
-                allow_draft_source=False,
-            )
-            if _practice_case_visible_to(source, age_bands, context):
-                results.append(projected)
-            continue
-        if not isinstance(source, dict) or not isinstance(source.get("scenarios"), list):
-            raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-        for scenario in source["scenarios"]:
-            if not isinstance(scenario, dict):
-                raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-            for field in ("id", "title", "trigger", "formation_tension"):
-                if not isinstance(scenario.get(field), str):
-                    raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-            for field in ("audience", "safe_outcomes"):
-                values = scenario.get(field)
-                if not isinstance(values, list) or any(not isinstance(value, str) for value in values):
-                    raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
-            if context["age_band"] in age_bands and audiences.intersection(scenario.get("audience", [])):
-                results.append({
-                    "id": scenario["id"], "title": scenario["title"], "trigger": scenario["trigger"],
-                    "formationTension": scenario["formation_tension"], "safeOutcomes": scenario["safe_outcomes"],
-                    "contentId": row["id"], "contentVersion": row["version"], "contentSha256": row["content_sha256"],
-                })
+        results.extend(_scenario_offers(row, age_bands))
+    return results
+
+
+def _lock_scenario_release_ids(cur, scenario_ids: list[str], *, exclusive: bool) -> None:
+    lock_function = (
+        "pg_catalog.pg_try_advisory_xact_lock" if exclusive else "pg_catalog.pg_try_advisory_xact_lock_shared"
+    )
+    cur.execute(
+        "SELECT pg_catalog.current_setting('transaction_isolation') AS isolation, "
+        "pg_catalog.bool_and(" + lock_function + "(pg_catalog.hashtextextended("
+        "pg_catalog.jsonb_build_array('btps:scenario-identity-publication:v1', "
+        "'sunday_school_ai_formation_content'::regclass::oid, scenario_id)::text, 0))) AS acquired "
+        "FROM pg_catalog.unnest(%s::text[]) AS ids(scenario_id)",
+        (scenario_ids,),
+    )
+    lock = cur.fetchone()
+    if lock["isolation"] != "read committed":
+        raise HTTPException(status_code=409, detail="Scenario identity publication requires READ COMMITTED isolation")
+    if not lock["acquired"]:
+        raise HTTPException(status_code=409, detail="Scenario identity publication is being changed")
+
+
+def _require_scenario_publication_identity(
+    cur, content_id: str, version: str, content: dict[str, Any], *, exclusive: bool,
+) -> None:
+    candidate = dict(content, id=content_id, version=version)
+    proposed = _scenario_offers(candidate, _scenario_age_bands(candidate))
+    scenario_ids = {item["id"] for item, _, _ in proposed}
+    if not scenario_ids:
+        return
+    _lock_scenario_release_ids(cur, sorted(scenario_ids), exclusive=exclusive)
+    # Read committed peers in a new statement once competing releases are fenced.
+    peers = [
+        (item, ages, audience)
+        for item, ages, audience in _released_scenario_offers(cur, replacing=(content_id, version, content["content_kind"]))
+        if item["id"] in scenario_ids
+    ]
+    for age in _SCENARIO_AUDIENCE:
+        for role in get_args(LearnerContextV1.model_fields["role"].annotation):
+            context = {"age_band": age, "role": role}
+            visible = [
+                item["id"] for item, ages, audience in proposed
+                if _scenario_visible_to(ages, audience, context)
+            ]
+            visible_ids = set(visible)
+            if len(visible_ids) != len(visible) or any(
+                item["id"] in visible_ids and _scenario_visible_to(ages, audience, context)
+                for item, ages, audience in peers
+            ):
+                raise HTTPException(status_code=409, detail="Scenario identity overlaps an existing learner publication")
+
+
+def _approved_scenarios(cur, context: dict[str, str]) -> list[dict[str, Any]]:
+    results = [
+        item for item, age_bands, audience in _released_scenario_offers(cur)
+        if _scenario_visible_to(age_bands, audience, context)
+    ]
     if len({item["id"] for item in results}) != len(results):
         raise HTTPException(status_code=409, detail=_SCENARIO_UNAVAILABLE)
     return results
@@ -1432,7 +1509,7 @@ def review_content(content_id: str, version: str, body: ContentReviewCreate, req
             _require_current_admin(cur, reviewer["email"])
             cur.execute(
                 "SELECT batch_id,content_kind,content_sha256,content_json,required_reviews_json,created_by,"
-                "published_at,source_provenance_json FROM sunday_school_ai_formation_content "
+                "published_at,age_bands_json,source_provenance_json FROM sunday_school_ai_formation_content "
                 "WHERE id=%s AND version=%s FOR UPDATE NOWAIT",
                 (content_id, version),
             )
@@ -1496,8 +1573,8 @@ def review_content(content_id: str, version: str, body: ContentReviewCreate, req
                 and not _qualification_blocked(content_id, content["source_provenance_json"])
                 and _case_publication_allowed(content, content_id, version)
             )
-            if publishable and content["batch_id"] == "10" and content["content_kind"] in _PRACTICE_CASE_KINDS:
-                publishable = _practice_case_can_publish_after_review(cur, content_id, version)
+            if publishable and content["batch_id"] == "10" and content["content_kind"] in _SCENARIO_CONTENT_KINDS:
+                publishable = _scenario_can_publish_after_review(cur, content_id, version, content)
             cur.execute(
                 "WITH review_clock AS MATERIALIZED (SELECT clock_timestamp() AS changed_at) "
                 "UPDATE sunday_school_ai_formation_content SET review_status=%s,"
@@ -1555,7 +1632,7 @@ def publish_content(content_id: str, version: str, body: ContentPublicationReque
                 raise HTTPException(status_code=403, detail="Current publisher permission is required")
             cur.execute(
                 "SELECT content_sha256,review_status,required_reviews_json,created_by,batch_id,content_kind,"
-                "content_json,source_provenance_json "
+                "content_json,age_bands_json,source_provenance_json "
                 "FROM sunday_school_ai_formation_content "
                 "WHERE id=%s AND version=%s FOR UPDATE NOWAIT",
                 (content_id, version),
@@ -1592,6 +1669,8 @@ def publish_content(content_id: str, version: str, body: ContentPublicationReque
             if content["batch_id"] == "10" and content["content_kind"] in _PRACTICE_CASE_KINDS:
                 _require_practice_case_publication_head(cur, content_id, version)
             scenario_publication = content["batch_id"] == "10" and content["content_kind"] in _SCENARIO_CONTENT_KINDS
+            if scenario_publication:
+                _require_scenario_publication_identity(cur, content_id, version, content, exclusive=True)
             cur.execute(
                 "UPDATE sunday_school_ai_formation_content SET published_at=CASE WHEN %s THEN "
                 "COALESCE(CASE WHEN retired_at IS NULL THEN published_at END,clock_timestamp()) ELSE NOW() END,"
