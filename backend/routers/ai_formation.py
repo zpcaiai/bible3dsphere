@@ -716,6 +716,31 @@ def _is_current_released_practice_case(version: str, released_peer_versions: lis
     return all(current > _practice_case_version_key(peer) for peer in released_peer_versions)
 
 
+def _require_practice_case_publication_head(cur, content_id: str, version: str) -> None:
+    cur.execute(
+        "SELECT pg_catalog.current_setting('transaction_isolation') AS isolation, "
+        "pg_catalog.pg_try_advisory_xact_lock(pg_catalog.hashtextextended("
+        "pg_catalog.jsonb_build_array('btps:practice-case-publication:v1', "
+        "'sunday_school_ai_formation_content'::regclass::oid, %s::text)::text, 0)) AS acquired",
+        (content_id,),
+    )
+    lock = cur.fetchone()
+    if lock["isolation"] != "read committed":
+        raise HTTPException(status_code=409, detail="Practice case publication requires READ COMMITTED isolation")
+    if not lock["acquired"]:
+        raise HTTPException(status_code=409, detail="Practice case publication is being changed")
+    # READ COMMITTED gives this statement a fresh snapshot after the asset lock is held.
+    cur.execute(
+        "SELECT c.version "
+        + _RELEASED_PRACTICE_CASE_PEERS
+        + "FROM sunday_school_ai_formation_content c WHERE c.id=%s AND c.version=%s",
+        (sorted(_PRACTICE_CASE_KINDS), content_id, version),
+    )
+    peers = cur.fetchone()["released_peer_versions"]
+    if not _is_current_released_practice_case(version, peers):
+        raise HTTPException(status_code=409, detail="A newer or equivalent practice case version has already been released")
+
+
 def project_practice_case_contract(
     source: Any,
     *,
@@ -1536,6 +1561,8 @@ def publish_content(content_id: str, version: str, body: ContentPublicationReque
                 raise HTTPException(status_code=409, detail="Publisher must be separate from author and reviewers")
             if not _case_publication_allowed(content, content_id, version):
                 raise HTTPException(status_code=409, detail="Practice case is not eligible for learner publication")
+            if content["batch_id"] == "10" and content["content_kind"] in _PRACTICE_CASE_KINDS:
+                _require_practice_case_publication_head(cur, content_id, version)
             scenario_publication = content["batch_id"] == "10" and content["content_kind"] in _SCENARIO_CONTENT_KINDS
             cur.execute(
                 "UPDATE sunday_school_ai_formation_content SET published_at=CASE WHEN %s THEN "

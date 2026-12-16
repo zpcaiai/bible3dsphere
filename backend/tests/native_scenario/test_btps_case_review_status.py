@@ -1,8 +1,12 @@
 """Real learner-route and publication controls for practice-case eligibility."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
+import time
 import uuid
 
+import httpx
+from psycopg2 import sql
 from psycopg2.extras import Json
 import pytest
 
@@ -389,6 +393,133 @@ def _bound_session_image(database, session_id):
         pid, *record = cur.fetchone()
         cur.execute('SELECT count(*) FROM sunday_school_ai_formation_audit WHERE resource_id=%s', (session_id,))
         return pid, (record, cur.fetchone()[0])
+
+
+def _overlapping_case_publish(database, client, headers, content_id, newer_version, newer_request, publish_older):
+    suffix = uuid.uuid4().hex[:12]
+    gate_key = int(suffix, 16)
+    gate_trigger = sql.Identifier('practice_publish_gate_' + suffix)
+    with closing(database()) as holder, closing(database()) as observer:
+        with holder.cursor() as cur:
+            cur.execute('SELECT pg_backend_pid(),pg_advisory_xact_lock(%s)', (gate_key,))
+            holder_pid = cur.fetchone()[0]
+        with observer.cursor() as cur:
+            cur.execute('SELECT current_schema()')
+            schema = cur.fetchone()[0]
+            function = sql.Identifier(schema, 'practice_publish_gate_' + suffix)
+            table = sql.Identifier(schema, 'sunday_school_ai_formation_content')
+            cur.execute(sql.SQL(
+                'CREATE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql AS $$ '
+                'BEGIN IF NEW.id={} AND NEW.version={} THEN PERFORM pg_catalog.pg_advisory_xact_lock({}); '
+                'END IF; RETURN NEW; END $$'
+            ).format(function, sql.Literal(content_id), sql.Literal(newer_version), sql.Literal(gate_key)))
+            cur.execute(sql.SQL('CREATE TRIGGER {} BEFORE UPDATE OF published_at ON {} '
+                                'FOR EACH ROW EXECUTE FUNCTION {}()').format(gate_trigger, table, function))
+            observer.commit()
+        base_url = client.base_url
+        assert base_url.host == '127.0.0.1' and base_url.port > 0
+        try:
+            with httpx.Client(base_url=base_url, timeout=5, trust_env=False) as other_client, \
+                    ThreadPoolExecutor(max_workers=1) as pool:
+                path, body = newer_request
+                future = pool.submit(other_client.post, path, headers=headers, json=body)
+                try:
+                    blocked_pids = []
+                    deadline = time.monotonic() + 2
+                    while not blocked_pids and time.monotonic() < deadline:
+                        with observer.cursor() as cur:
+                            cur.execute("SELECT pid FROM pg_stat_activity WHERE wait_event='advisory' "
+                                        "AND %s=ANY(pg_blocking_pids(pid))", (holder_pid,))
+                            blocked_pids = [row[0] for row in cur.fetchall()]
+                        observer.rollback()
+                        if not blocked_pids:
+                            time.sleep(0.01)
+                    assert len(blocked_pids) == 1 and blocked_pids[0] != holder_pid
+                    older = publish_older()
+                finally:
+                    holder.rollback()
+                newer = future.result(timeout=5)
+        finally:
+            with observer.cursor() as cur:
+                cur.execute(sql.SQL('DROP TRIGGER {} ON {}').format(gate_trigger, table))
+                cur.execute(sql.SQL('DROP FUNCTION {}()').format(function))
+                observer.commit()
+    return newer, older, holder_pid, blocked_pids[0]
+
+
+@pytest.mark.parametrize('mode', ['newer_active', 'newer_retired', 'overlap'])
+def test_older_practice_case_publication_is_rejected(
+    case_runtime_service, actors, isolated_rate_limits, monkeypatch, mode,
+):
+    client, database, _, _ = case_runtime_service
+    team, (publisher, publisher_headers), _ = actors
+    _configure_env(monkeypatch, team, publisher)
+    case_id = 'SYN-PUBLISH-ORDER-' + uuid.uuid4().hex[:10].upper()
+    content_id = 'curriculum.batch10.case.' + case_id.lower()
+    older, newer = ('1.2.0', '1.10.0') if mode == 'newer_retired' else ('2', '10')
+    path = f'{BASE}/content/{content_id}/versions'
+
+    def image(version):
+        with closing(database()) as conn, conn.cursor() as cur:
+            cur.execute('SELECT pg_backend_pid(),to_jsonb(c) FROM sunday_school_ai_formation_content c '
+                        'WHERE id=%s AND version=%s', (content_id, version))
+            pid, content = cur.fetchone()
+            cur.execute("SELECT to_jsonb(a) FROM sunday_school_ai_formation_audit a "
+                        "WHERE resource_id=%s AND action='content.published' ORDER BY id",
+                        (f'{content_id}@{version}',))
+            return pid, (content, cur.fetchall())
+
+    with (
+        _inserted_case_row(database, content_id=content_id, version=older,
+                           payload=_synthetic_approved_case(case_id, version=int(older.split('.')[0]))) as (_, _, old_hash),
+        _inserted_case_row(database, content_id=content_id, version=newer,
+                           payload=dict(_synthetic_approved_case(case_id, version=int(newer.split('.')[0])),
+                                        title='Newer synthetic case')) as (_, _, new_hash),
+    ):
+        for version, digest in [(older, old_hash), (newer, new_hash)]:
+            for role in required_reviews('10'):
+                response = client.post(f'{path}/{version}/reviews', headers=team[role][1], json={
+                    'reviewer_role': role, 'decision': 'approve', 'content_sha256': digest,
+                    'reason_codes': REQUIRED_REVIEW_ATTESTATIONS[role],
+                })
+                assert response.status_code == 201, response.text
+        new_request = (f'{path}/{newer}/publish', {'content_sha256': new_hash, 'reason_code': 'ORDER_CHECK'})
+
+        def publish_older():
+            return client.post(f'{path}/{older}/publish', headers=publisher_headers,
+                               json={'content_sha256': old_hash, 'reason_code': 'ORDER_CHECK'})
+
+        _, before = image(older)
+        lock_pids = []
+        if mode == 'overlap':
+            current, denied, holder_pid, publisher_pid = _overlapping_case_publish(
+                database, client, publisher_headers, content_id, newer, new_request, publish_older,
+            )
+            lock_pids = [holder_pid, publisher_pid]
+        else:
+            current = client.post(new_request[0], headers=publisher_headers, json=new_request[1])
+            assert current.status_code == 200, current.text
+            if mode == 'newer_retired':
+                retired = client.post(f'{path}/{newer}/retire', headers=publisher_headers)
+                assert retired.status_code == 200, retired.text
+            denied = publish_older()
+        pid, after = image(older)
+        print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+            'label': 'publish_version_order_' + mode, 'backend_pid': pid, 'sha256': _digest(after),
+            'statuses': [current.status_code, denied.status_code], 'unchanged': after == before,
+            'audit_delta': len(after[1]) - len(before[1]), 'lock_pids': lock_pids,
+        }), flush=True)
+        assert current.status_code == 200, current.text
+        assert denied.status_code == 409, denied.text
+        assert after == before
+        if mode == 'overlap':
+            assert denied.json()['detail'] == 'Practice case publication is being changed'
+            retry = publish_older()
+            assert retry.status_code == 409
+            assert retry.json()['detail'] == 'A newer or equivalent practice case version has already been released'
+            assert image(older)[1] == before
+        else:
+            assert denied.json()['detail'] == 'A newer or equivalent practice case version has already been released'
 
 
 @pytest.mark.parametrize(('old_version', 'new_version', 'withdrawal'), [
