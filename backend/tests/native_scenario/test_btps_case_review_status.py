@@ -634,6 +634,82 @@ def test_older_practice_case_publication_is_rejected(
             assert denied.json()['detail'] == 'A newer or equivalent practice case version has already been released'
 
 
+@pytest.mark.parametrize('newer_state', ['active', 'retired', 'publishing'])
+def test_practice_case_review_publishability_matches_released_versions(
+    case_runtime_service, actors, isolated_rate_limits, monkeypatch, newer_state,
+):
+    client, database, _, _ = case_runtime_service
+    team, (publisher, publisher_headers), _ = actors
+    _configure_env(monkeypatch, team, publisher)
+    case_id = 'SYN-REVIEW-READY-' + uuid.uuid4().hex[:10].upper()
+    content_id = 'curriculum.batch10.case.' + case_id.lower()
+    path = f'{BASE}/content/{content_id}/versions'
+    roles = required_reviews('10')
+
+    def approve(version, digest, role):
+        return client.post(f'{path}/{version}/reviews', headers=team[role][1], json={
+            'reviewer_role': role, 'decision': 'approve', 'content_sha256': digest,
+            'reason_codes': REQUIRED_REVIEW_ATTESTATIONS[role],
+        })
+
+    def stored_review():
+        with closing(database()) as conn, conn.cursor() as cur:
+            cur.execute('SELECT pg_backend_pid(),review_status,review_event_seq_counter '
+                        'FROM sunday_school_ai_formation_content WHERE id=%s AND version=%s', (content_id, '1'))
+            pid, status, sequence = cur.fetchone()
+            cur.execute("SELECT id::text,content_sha256 FROM sunday_school_ai_formation_content_reviews "
+                        "WHERE content_id=%s AND content_version='1' ORDER BY event_seq DESC LIMIT 1", (content_id,))
+            return pid, status, sequence, cur.fetchone()
+
+    with (
+        _inserted_case_row(database, content_id=content_id, version='1',
+                           payload=_synthetic_approved_case(case_id)) as (_, _, older_digest),
+        _inserted_case_row(database, content_id=content_id, version='2',
+                           payload=_synthetic_approved_case(case_id, version=2)) as (_, _, newer_digest),
+    ):
+        for version, digest in [('1', older_digest), ('2', newer_digest)]:
+            for role in roles:
+                response = approve(version, digest, role)
+                assert response.status_code == 201, response.text
+            assert response.json()['publishable'] is True
+        _, _, previous_sequence, _ = stored_review()
+        publication = (f'{path}/2/publish', {'content_sha256': newer_digest, 'reason_code': 'READINESS_CHECK'})
+
+        def review_older():
+            return approve('1', older_digest, roles[-1])
+
+        overlap_pids = []
+        if newer_state == 'publishing':
+            published, reviewed, holder, backend = _overlapping_case_publish(
+                database, client, publisher_headers, content_id, '2', publication, review_older,
+            )
+            overlap_pids = [holder, backend]
+        else:
+            published = client.post(publication[0], headers=publisher_headers, json=publication[1])
+            assert published.status_code == 200, published.text
+            if newer_state == 'retired':
+                retired = client.post(f'{path}/2/retire', headers=publisher_headers)
+                assert retired.status_code == 200, retired.text
+            reviewed = review_older()
+        assert published.status_code == 200 and reviewed.status_code == 201
+        denied = client.post(f'{path}/1/publish', headers=publisher_headers, json={
+            'content_sha256': older_digest, 'reason_code': 'READINESS_CHECK',
+        })
+        recorded = reviewed.json()
+        pid, status, sequence, latest = stored_review()
+        print('GOV06_CASE_POSTIMAGE ' + json.dumps({
+            'label': 'review_release_readiness_' + newer_state, 'backend_pid': pid,
+            'sha256': _digest([status, sequence, latest]), 'lock_pids': overlap_pids,
+            'publishable': recorded['publishable'], 'review_status': recorded['reviewStatus'],
+            'review_persisted': latest == (recorded['reviewId'], older_digest) and sequence == previous_sequence + 1,
+            'publish_status': denied.status_code,
+        }), flush=True)
+        assert recorded['publishable'] is False
+        assert recorded['reviewStatus'] == status == 'approved'
+        assert pid > 0 and latest == (recorded['reviewId'], older_digest) and sequence == previous_sequence + 1
+        assert denied.status_code == 409
+
+
 @pytest.mark.parametrize(('old_version', 'new_version', 'withdrawal'), [
     pytest.param('2', '10', 'retirement', id='integer-retirement'),
     pytest.param('1.2.0', '1.10.0', 'adverse_review', id='semver-adverse-review'),

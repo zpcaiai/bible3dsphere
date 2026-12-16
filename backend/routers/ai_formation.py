@@ -737,8 +737,7 @@ def _lock_practice_case_release(cur, content_id: str, *, exclusive: bool) -> Non
         raise HTTPException(status_code=409, detail=detail)
 
 
-def _require_practice_case_publication_head(cur, content_id: str, version: str) -> None:
-    _lock_practice_case_release(cur, content_id, exclusive=True)
+def _practice_case_release_is_current(cur, content_id: str, version: str) -> bool:
     # READ COMMITTED gives this statement a fresh snapshot after the asset lock is held.
     cur.execute(
         "SELECT c.version "
@@ -747,8 +746,21 @@ def _require_practice_case_publication_head(cur, content_id: str, version: str) 
         (sorted(_PRACTICE_CASE_KINDS), content_id, version),
     )
     peers = cur.fetchone()["released_peer_versions"]
-    if not _is_current_released_practice_case(version, peers):
+    return _is_current_released_practice_case(version, peers)
+
+
+def _require_practice_case_publication_head(cur, content_id: str, version: str) -> None:
+    _lock_practice_case_release(cur, content_id, exclusive=True)
+    if not _practice_case_release_is_current(cur, content_id, version):
         raise HTTPException(status_code=409, detail="A newer or equivalent practice case version has already been released")
+
+
+def _practice_case_can_publish_after_review(cur, content_id: str, version: str) -> bool:
+    try:
+        _lock_practice_case_release(cur, content_id, exclusive=False)
+        return _practice_case_release_is_current(cur, content_id, version)
+    except HTTPException:
+        return False
 
 
 def project_practice_case_contract(
@@ -1482,6 +1494,8 @@ def review_content(content_id: str, version: str, body: ContentReviewCreate, req
                 and not _qualification_blocked(content_id, content["source_provenance_json"])
                 and _case_publication_allowed(content, content_id, version)
             )
+            if publishable and content["batch_id"] == "10" and content["content_kind"] in _PRACTICE_CASE_KINDS:
+                publishable = _practice_case_can_publish_after_review(cur, content_id, version)
             cur.execute(
                 "WITH review_clock AS MATERIALIZED (SELECT clock_timestamp() AS changed_at) "
                 "UPDATE sunday_school_ai_formation_content SET review_status=%s,"
