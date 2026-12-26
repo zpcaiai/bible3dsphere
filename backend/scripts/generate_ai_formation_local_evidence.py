@@ -42,10 +42,12 @@ def artifact_files() -> list[Path]:
         BACKEND / "scripts" / "verify_full_postgis_migration_chain.py",
         BACKEND / "scripts" / "verify_ai_formation_migrations.py",
         WEB / "e2e" / "ai-formation.spec.js",
+        WEB / "e2e" / "ai-formation-live-pg17.spec.js",
         WEB / "playwright.config.js",
         WEB / "src" / "features" / "ai-formation" / "AiFormationPage.jsx",
         WEB / "src" / "features" / "ai-formation" / "BatchWorkspace.jsx",
         WEB / "src" / "features" / "ai-formation" / "GovernanceWorkspace.jsx",
+        WEB / "src" / "features" / "ai-formation" / "QualificationWorkspacePanel.jsx",
         WEB / "src" / "features" / "ai-formation" / "ScenarioRuntime.jsx",
         WEB / "src" / "features" / "ai-formation" / "api.js",
         WEB / "src" / "features" / "ai-formation" / "program.js",
@@ -60,12 +62,16 @@ def artifact_files() -> list[Path]:
         "0239_ai_formation_production_workflows.sql",
         "0240_ai_formation_reviewed_asset_catalog.sql",
         "0241_ai_formation_five_role_content_review.sql",
+        "0251_btps_r1_review_order.sql",
+        "0252_btps_r1_human_qualification_and_blind_eval.sql",
     ))
     files.extend(BACKEND / "migrations" / "rollback" / name for name in (
         "0238_sunday_school_ai_formation_batches_01_12.down.sql",
         "0239_ai_formation_production_workflows.down.sql",
         "0240_ai_formation_reviewed_asset_catalog.down.sql",
         "0241_ai_formation_five_role_content_review.down.sql",
+        "0251_btps_r1_review_order.down.sql",
+        "0252_btps_r1_human_qualification_and_blind_eval.down.sql",
     ))
     return sorted(set(files), key=lambda path: str(path))
 
@@ -162,6 +168,23 @@ def not_run_evidence(gate: str, artifact_hash: str, generated_at: str) -> dict[s
 def collect_local_evidence(*, database_url: str, artifact_hash: str) -> list[dict[str, Any]]:
     generated_at = datetime.now(UTC).isoformat()
     evidence = {gate: not_run_evidence(gate, artifact_hash, generated_at) for gate in GATES}
+    # Rehearse forward/rollback/re-forward inside a rolled-back transaction
+    # before the integration suite populates immutable 0251/0252 review rows.
+    evidence["rollback_rehearsal"] = run_gate_command(
+        gate="rollback_rehearsal",
+        args=[
+            sys.executable,
+            str(BACKEND / "scripts" / "verify_ai_formation_migrations.py"),
+            "--allow-local-test-database",
+        ],
+        cwd=API_ROOT,
+        artifact_hash=artifact_hash,
+        environment={"AI_FORMATION_MIGRATION_DATABASE_URL": database_url},
+        evidence_command=(
+            f"{shlex.quote(sys.executable)} backend/scripts/verify_ai_formation_migrations.py "
+            "--allow-local-test-database (URL supplied via redacted environment variable)"
+        ),
+    )
     evidence["tenant_isolation"] = run_gate_command(
         gate="tenant_isolation",
         args=[sys.executable, "-m", "pytest", "-q", "backend/tests/test_ai_formation_integration.py"],
@@ -184,21 +207,6 @@ def collect_local_evidence(*, database_url: str, artifact_hash: str) -> list[dic
         ],
         cwd=WEB,
         artifact_hash=artifact_hash,
-    )
-    evidence["rollback_rehearsal"] = run_gate_command(
-        gate="rollback_rehearsal",
-        args=[
-            sys.executable,
-            str(BACKEND / "scripts" / "verify_ai_formation_migrations.py"),
-            "--allow-local-test-database",
-        ],
-        cwd=API_ROOT,
-        artifact_hash=artifact_hash,
-        environment={"AI_FORMATION_MIGRATION_DATABASE_URL": database_url},
-        evidence_command=(
-            f"{shlex.quote(sys.executable)} backend/scripts/verify_ai_formation_migrations.py "
-            "--allow-local-test-database (URL supplied via redacted environment variable)"
-        ),
     )
     return [evidence[gate] for gate in GATES]
 
