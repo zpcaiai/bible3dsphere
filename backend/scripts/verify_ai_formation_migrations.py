@@ -23,8 +23,12 @@ FORWARD = (
     MIGRATIONS / "0239_ai_formation_production_workflows.sql",
     MIGRATIONS / "0240_ai_formation_reviewed_asset_catalog.sql",
     MIGRATIONS / "0241_ai_formation_five_role_content_review.sql",
+    MIGRATIONS / "0251_btps_r1_review_order.sql",
+    MIGRATIONS / "0252_btps_r1_human_qualification_and_blind_eval.sql",
 )
 ROLLBACK = (
+    MIGRATIONS / "rollback" / "0252_btps_r1_human_qualification_and_blind_eval.down.sql",
+    MIGRATIONS / "rollback" / "0251_btps_r1_review_order.down.sql",
     MIGRATIONS / "rollback" / "0241_ai_formation_five_role_content_review.down.sql",
     MIGRATIONS / "rollback" / "0240_ai_formation_reviewed_asset_catalog.down.sql",
     MIGRATIONS / "rollback" / "0239_ai_formation_production_workflows.down.sql",
@@ -37,6 +41,11 @@ EXPECTED_TABLES = (
     "sunday_school_ai_formation_audit",
     "sunday_school_ai_formation_release_evidence",
     "sunday_school_ai_formation_release_decisions",
+    "sunday_school_ai_formation_review_work_orders",
+    "sunday_school_ai_formation_blind_protocols",
+    "sunday_school_ai_formation_blind_slots",
+    "sunday_school_ai_formation_blind_ratings",
+    "sunday_school_ai_formation_blind_adjudications",
 )
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 

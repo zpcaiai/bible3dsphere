@@ -22,14 +22,14 @@ from psycopg2 import pool
 BACKEND = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND))
 
-from core.migrations import MIGRATIONS_DIR, run_migrations  # noqa: E402
-from db_schema import init_db_postgresql  # noqa: E402
-from decision_support import SFDS_TABLES_SQL  # noqa: E402
-from mvfe.db.postgres import init_mvfe_tables  # noqa: E402
-from mvfe.db.graph_schema import MVFE_GRAPH_SCHEMA_SQL  # noqa: E402
+from core.migrations import MIGRATIONS_DIR, run_migrations
+from db_schema import init_db_postgresql
+from decision_support import SFDS_TABLES_SQL
+from mvfe.db.postgres import init_mvfe_tables
+from mvfe.db.graph_schema import MVFE_GRAPH_SCHEMA_SQL
 
 
-AI_MIGRATION_VERSIONS = ("0238", "0239", "0240", "0241")
+AI_MIGRATION_VERSIONS = ("0238", "0239", "0240", "0241", "0251", "0252")
 
 
 def _database_name(url: str) -> str:
@@ -120,11 +120,16 @@ def _rollback_ai_migrations(url: str) -> dict[str, bool]:
                 cur.execute("DELETE FROM schema_migrations WHERE version=%s", (version,))
             cur.execute(
                 "SELECT to_regclass('public.sunday_school_ai_formation_records'),"
-                "to_regclass('public.sunday_school_ai_formation_content')"
+                "to_regclass('public.sunday_school_ai_formation_content'),"
+                "to_regclass('public.sunday_school_ai_formation_review_work_orders')"
             )
-            records_table, content_table = cur.fetchone()
+            records_table, content_table, work_orders_table = cur.fetchone()
         conn.commit()
-        return {"recordsTableRemoved": records_table is None, "contentTableRemoved": content_table is None}
+        return {
+            "recordsTableRemoved": records_table is None,
+            "contentTableRemoved": content_table is None,
+            "workOrdersTableRemoved": work_orders_table is None,
+        }
     finally:
         conn.close()
 
@@ -171,7 +176,7 @@ def verify(url: str) -> dict:
         "completedAt": datetime.now(UTC).isoformat(),
         "result": "passed",
         "limitations": [
-            "All historical migrations were applied forward; only migrations 0238-0241 have repository rollback SQL and were rolled back/reapplied.",
+            "All historical migrations were applied forward; migrations 0238-0241 and 0251-0252 have repository rollback SQL and were rolled back/reapplied.",
             "The database was disposable and contained no production data.",
         ],
     }
