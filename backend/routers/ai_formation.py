@@ -1416,11 +1416,88 @@ def _validated_required_roles(stored_roles: Any) -> list[str]:
     return list(stored_roles)
 
 
+def _review_epochs_enabled(cur: RealDictCursor) -> bool:
+    """Only a wholly pre-0254 installation may use unversioned approvals."""
+    cur.execute(
+        """
+        WITH expected(rel, trigger_name, handler) AS (VALUES
+            ('users','btps_r1_rotate_user_epoch','btps_r1_user_epoch'),
+            ('users','btps_r1_alias_epoch','btps_r1_invalidate_reviewer'),
+            ('user_roles','btps_r1_role_epoch','btps_r1_invalidate_reviewer'),
+            ('account_deletion_requests','btps_r1_deletion_epoch','btps_r1_invalidate_reviewer'),
+            ('sunday_school_ai_formation_content_reviews','btps_r1_review_stamp_epoch','btps_r1_stamp_review_epoch'),
+            ('sunday_school_ai_formation_content_reviews','btps_r1_review_assign_order','btps_r1_review_assign_order'),
+            ('sunday_school_ai_formation_content_reviews','btps_r1_review_immutable_event','btps_r1_review_immutable_event')
+        ), installed AS (
+            SELECT t.tgname, t.tgenabled IN ('O','A') AND NOT t.tgisinternal
+                   AND p.proname = e.handler AND p.pronamespace = c.relnamespace
+                   AND NOT p.prosecdef AS valid
+            FROM expected e
+            JOIN pg_catalog.pg_class c ON c.oid = pg_catalog.to_regclass(e.rel)
+            JOIN pg_catalog.pg_trigger t ON t.tgrelid = c.oid AND t.tgname = e.trigger_name
+            JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
+        )
+        SELECT count(*) AS present,
+               count(*) FILTER (WHERE atttypid = 'uuid'::regtype AND NOT atthasdef AND NOT attnotnull) AS valid,
+               (SELECT count(*) FROM installed WHERE valid) AS enabled,
+               (SELECT count(*) FROM installed WHERE tgname LIKE '%epoch') AS epoch_triggers
+          FROM pg_catalog.pg_attribute
+         WHERE NOT attisdropped AND (
+             (attrelid = pg_catalog.to_regclass('users') AND attname = 'btps_reviewer_epoch')
+             OR (attrelid = pg_catalog.to_regclass('sunday_school_ai_formation_content_reviews')
+                 AND attname IN ('reviewer_epoch','reviewer_policy_revision')))
+        """
+    )
+    schema = cur.fetchone()
+    if schema["valid"] == 3 and schema["enabled"] == 7:
+        return True
+    configured = any(name + "_REVISION" in os.environ for name in _REVIEW_AUTHORITY_ENV.values())
+    if schema["present"] or schema["epoch_triggers"] or configured:
+        raise HTTPException(status_code=409, detail="Reviewer authority schema requires reconciliation")
+    return False
+
+
+def _review_policy_revision(role: str) -> str | None:
+    """Operator-owned, non-reusable generation of this named reviewer allowlist."""
+    raw = os.getenv(_REVIEW_AUTHORITY_ENV[role] + "_REVISION", "")
+    try:
+        revision = uuid.UUID(raw)
+    except ValueError:
+        return None
+    return raw if revision.int and str(revision) == raw else None
+
+
+def _review_epoch_current(
+    cur: RealDictCursor, row: dict[str, Any], locked_epochs: dict[str, str | None],
+) -> bool:
+    if row.get("epoch_required") is False:
+        return True
+    if row.get("epoch_required") is not True:
+        return False
+    revision = _review_policy_revision(row["reviewer_role"])
+    if not revision or str(row["reviewer_policy_revision"]) != revision or row["reviewer_epoch"] is None:
+        return False
+    email = row["reviewer_email"].strip()
+    if email not in locked_epochs:
+        # Re-read after the current-admin check acquired the user/role locks.
+        # A join before the lock could pair an old vote with a reinstated user.
+        cur.execute(
+            "SELECT coalesce(btps_reviewer_epoch,'00000000-0000-0000-0000-000000000000'::uuid)::text AS epoch "
+            "FROM users WHERE lower(email)=lower(%s) ORDER BY email LIMIT 2 FOR SHARE NOWAIT",
+            (email,),
+        )
+        accounts = cur.fetchall()
+        locked_epochs[email] = accounts[0]["epoch"] if len(accounts) == 1 else None
+    return locked_epochs[email] == str(row["reviewer_epoch"])
+
+
 def _effective_approvals(
     cur: RealDictCursor, reviews: list[dict[str, Any]], required: set[str], author: Any,
-    *, check_admin: Callable[..., bool] | None = None,
+    *, check_admin: Callable[..., bool] | None = None, locked_epochs: dict[str, str | None] | None = None,
 ) -> dict[str, dict[str, Any]]:
     checker = check_admin if check_admin is not None else _state.get("is_admin")
+    if locked_epochs is None:
+        locked_epochs = {}
     normalized_author = author.strip().casefold() if isinstance(author, str) else ""
     candidate_approvals: dict[str, dict[str, Any]] = {}
     for row in reviews:
@@ -1442,6 +1519,7 @@ def _effective_approvals(
             and _authorized_email(email, _REVIEW_AUTHORITY_ENV[role])
             and bool(checker)
             and checker(email.strip(), cursor=cur)
+            and _review_epoch_current(cur, row, locked_epochs)
         ):
             candidate_approvals[role] = row
     email_counts: dict[str, int] = {}
@@ -1470,17 +1548,23 @@ def _review_has_event_seq(cur) -> bool:
 def _latest_reviews_state(
     cur, content_id: str, version: str, content_sha256: str
 ) -> tuple[list[dict[str, Any]], set[str]]:
+    epochs = _review_epochs_enabled(cur)
     if _review_has_event_seq(cur):
+        extra = ",true AS epoch_required,reviewer_epoch,reviewer_policy_revision" if epochs else ",false AS epoch_required"
         cur.execute(
-            "SELECT id,reviewer_role,reviewer_email,decision,content_sha256,created_at,reason_codes_json,event_seq "
+            "SELECT id,reviewer_role,reviewer_email,decision,content_sha256,created_at,reason_codes_json,event_seq"
+            + extra + " "
             "FROM sunday_school_ai_formation_content_reviews "
             "WHERE content_id=%s AND content_version=%s AND content_sha256=%s "
             "ORDER BY reviewer_role,(event_seq IS NOT NULL) DESC,event_seq DESC,created_at DESC,id DESC",
             (content_id, version, content_sha256),
         )
+    elif epochs:
+        raise HTTPException(status_code=409, detail="Review event ordering requires reconciliation")
     else:
         cur.execute(
-            "SELECT id,reviewer_role,reviewer_email,decision,content_sha256,created_at,reason_codes_json "
+            "SELECT id,reviewer_role,reviewer_email,decision,content_sha256,created_at,reason_codes_json,"
+            "false AS epoch_required "
             "FROM sunday_school_ai_formation_content_reviews "
             "WHERE content_id=%s AND content_version=%s AND content_sha256=%s "
             "ORDER BY reviewer_role,created_at DESC,id DESC",
@@ -1524,7 +1608,14 @@ def _publication_approvals_current(cur, rows: list[dict[str, Any]]) -> set[tuple
     if not governed:
         return allowed
 
-    sequence = "r.event_seq" if _review_has_event_seq(cur) else "NULL::bigint AS event_seq"
+    has_sequence = _review_has_event_seq(cur)
+    sequence = "r.event_seq" if has_sequence else "NULL::bigint AS event_seq"
+    if _review_epochs_enabled(cur):
+        if not has_sequence:
+            raise HTTPException(status_code=409, detail="Review event ordering requires reconciliation")
+        sequence += ",true AS epoch_required,r.reviewer_epoch,r.reviewer_policy_revision"
+    else:
+        sequence += ",false AS epoch_required"
     cur.execute(
         "SELECT r.content_id,r.content_version,r.id,r.reviewer_role,r.reviewer_email,r.decision,"
         "r.created_at,r.reason_codes_json," + sequence + " "
@@ -1540,6 +1631,7 @@ def _publication_approvals_current(cur, rows: list[dict[str, Any]]) -> set[tuple
         reviews_by_version.setdefault(key, []).append(review)
 
     authority_by_email: dict[str, bool] = {}
+    locked_epochs: dict[str, str | None] = {}
     checker = _state.get("is_admin")
 
     def current_admin(email: str, *, cursor: RealDictCursor) -> bool:
@@ -1561,7 +1653,9 @@ def _publication_approvals_current(cur, rows: list[dict[str, Any]]) -> set[tuple
         latest, ambiguous = _latest_review_decisions(reviews_by_version.get(key, []))
         if ambiguous or any(review["decision"] in {"reject", "request_changes"} for review in latest):
             continue
-        approvals = _effective_approvals(cur, latest, required, row["created_by"], check_admin=current_admin)
+        approvals = _effective_approvals(
+            cur, latest, required, row["created_by"], check_admin=current_admin, locked_epochs=locked_epochs,
+        )
         if required.issubset(approvals):
             allowed.add(key)
     return allowed
@@ -1617,20 +1711,35 @@ def review_content(content_id: str, version: str, body: ContentReviewCreate, req
                             "missingAttestations": missing_attestations,
                         },
                     )
+            required = set(stored_roles)
+            fields = "content_id,content_version,content_sha256,reviewer_email,reviewer_role,decision,reason_codes_json,note"
+            values = [
+                content_id, version, body.content_sha256, reviewer["email"], body.reviewer_role,
+                body.decision, Json(body.reason_codes), body.note,
+            ]
+            previous_authority_lost = False
+            if _review_epochs_enabled(cur) and body.decision == "approve":
+                revision = _review_policy_revision(body.reviewer_role)
+                if not revision:
+                    raise HTTPException(status_code=409, detail="Current reviewer policy revision required")
+                fields += ",reviewer_policy_revision"
+                values.append(revision)
+                if content["published_at"] is not None:
+                    previous, ambiguous = _latest_reviews_state(cur, content_id, version, body.content_sha256)
+                    prior = _effective_approvals(cur, previous, required, content["created_by"])
+                    previous_authority_lost = (
+                        bool(ambiguous) or not required.issubset(prior)
+                        or any(row["decision"] != "approve" for row in previous)
+                    )
+            placeholders = ",".join(["%s"] * len(values))
             cur.execute(
-                "INSERT INTO sunday_school_ai_formation_content_reviews"
-                "(content_id,content_version,content_sha256,reviewer_email,reviewer_role,decision,reason_codes_json,note) "
-                "VALUES(%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
-                (
-                    content_id, version, body.content_sha256, reviewer["email"], body.reviewer_role,
-                    body.decision, Json(body.reason_codes), body.note,
-                ),
+                f"INSERT INTO sunday_school_ai_formation_content_reviews ({fields}) "
+                f"VALUES({placeholders}) RETURNING id", values,
             )
             review_id = str(cur.fetchone()["id"])
             reviews, ambiguous_roles = _latest_reviews_state(cur, content_id, version, body.content_sha256)
             if body.reviewer_role in ambiguous_roles:
                 raise HTTPException(status_code=409, detail="Historical review timestamp ambiguity requires fresh review")
-            required = set(stored_roles)
             approvals = _effective_approvals(cur, reviews, required, content["created_by"])
             distinct_reviewers = {row["reviewer_email"].strip().casefold() for row in approvals.values()}
             approved = (
@@ -1655,20 +1764,22 @@ def review_content(content_id: str, version: str, body: ContentReviewCreate, req
             )
             if publishable and content["batch_id"] == "10" and content["content_kind"] in _SCENARIO_CONTENT_KINDS:
                 publishable = _scenario_can_publish_after_review(cur, content_id, version, content)
+            # A replacement approval can complete the review quorum, but
+            # cannot reopen the previous publisher's interval or sessions.
+            retire = content["published_at"] is not None and (status != "approved" or previous_authority_lost)
             cur.execute(
                 "WITH review_clock AS MATERIALIZED (SELECT clock_timestamp() AS changed_at) "
                 "UPDATE sunday_school_ai_formation_content SET review_status=%s,"
-                "retired_at=CASE WHEN %s<>'approved' AND published_at IS NOT NULL "
-                "THEN COALESCE(retired_at,review_clock.changed_at) ELSE retired_at END,"
-                "published_at=CASE WHEN %s<>'approved' THEN NULL ELSE published_at END,"
+                "retired_at=CASE WHEN %s THEN COALESCE(retired_at,review_clock.changed_at) ELSE retired_at END,"
+                "published_at=CASE WHEN %s THEN NULL ELSE published_at END,"
                 "updated_at=review_clock.changed_at FROM review_clock WHERE id=%s AND version=%s",
-                (status, status, status, content_id, version),
+                (status, retire, retire, content_id, version),
             )
             _write_audit(
                 cur, actor_email=reviewer["email"], action="content.reviewed", resource_type="content_version",
                 resource_id=f"{content_id}@{version}", reason_codes=body.reason_codes,
             )
-            if status != "approved" and content["published_at"] is not None:
+            if retire:
                 _write_audit(
                     cur, actor_email=reviewer["email"], action="content.auto_retired",
                     resource_type="content_version", resource_id=f"{content_id}@{version}",
