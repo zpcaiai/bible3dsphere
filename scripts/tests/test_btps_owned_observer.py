@@ -37,6 +37,7 @@ class PinnedObserverTests(unittest.TestCase):
         return row
 
     def test_both_commands_bind_the_same_reviewed_bytes_and_process_state(self):
+        self.assertEqual(checkout.OBSERVER_BYTES, checkout.OBSERVER.stat().st_size)
         self.assertEqual(checkout.OBSERVER_SHA256, hashlib.sha256(checkout.OBSERVER.read_bytes()).hexdigest())
         self.assertIs(locality.load_owned_observer, checkout.load_owned_observer)
         self.assertIs(locality.load_owned_observer(), checkout.load_owned_observer())
@@ -60,9 +61,9 @@ class PinnedObserverTests(unittest.TestCase):
         self.assertTrue(all(p["pid"] > 0 and p["cleanup"] == "CONFIRMED_ABSENT" for p in result["phases"]))
 
     def test_locality_refuses_oversized_observer_before_docker(self):
-        source = self.root / "oversized.py"
-        with source.open("xb") as stream:
-            stream.truncate(1024 * 1024 + 1)
+        # Exercise the size fence without allocating a file beyond the worker's write limit.
+        source = Path(__file__).resolve().parents[2] / "bible" / "cuv_bible.csv"
+        self.assertGreater(source.stat().st_size, 1024 * 1024)
         destination = self.root / "inspection"
         with patch.object(checkout, "OBSERVER", source):
             with self.assertRaisesRegex(ValueError, "HOST_OBSERVER_DRIFT"):
@@ -82,11 +83,16 @@ class PinnedObserverTests(unittest.TestCase):
 
     def test_untrusted_file_or_symlink_is_refused_even_after_success(self):
         checkout.load_owned_observer()
+        raw = checkout.OBSERVER.read_bytes()
         copy = self.root / "observer.py"
-        copy.write_bytes(checkout.OBSERVER.read_bytes() + b"\nraise AssertionError('unverified bytes ran')\n")
+        copy.write_bytes(raw + b"\nraise AssertionError('unverified bytes ran')\n")
+        changed = self.root / "same-size.py"
+        changed.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+        truncated = self.root / "truncated.py"
+        truncated.write_bytes(raw[:-1])
         link = self.root / "observer-link.py"
         link.symlink_to(checkout.OBSERVER)
-        for path in (copy, link):
+        for path in (copy, changed, truncated, link):
             with self.subTest(path=path), patch.object(checkout, "OBSERVER", path):
                 with self.assertRaisesRegex(ValueError, "HOST_OBSERVER_DRIFT"):
                     checkout.load_owned_observer()

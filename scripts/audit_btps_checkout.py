@@ -17,6 +17,7 @@ from typing import Callable
 OBSERVER = Path('/Users/stephen/DevProjects/AIProjects/elmos/tooling/bytecode_owned_process.py')
 # elmos 08b632fd9c, tooling/bytecode_owned_process.py. Only the POSIX path is qualified.
 OBSERVER_SHA256 = '93ed9723f35608ce2de29affe1d824abff42c9ac8760f27f3bab48b9afd27736'
+OBSERVER_BYTES = 15523
 _OBSERVER_LOCK = threading.Lock()
 GIT = '/usr/bin/git'
 R1_BASE_COMMIT = '1c85c2d02cc23d50815d7e09f04a81a78d1fe41f'
@@ -47,7 +48,7 @@ def load_owned_observer() -> Callable[..., dict]:
         fd = os.open(OBSERVER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as stream:
             before = os.fstat(fd)
-            if not stat.S_ISREG(before.st_mode) or before.st_size > 1024 * 1024:
+            if not stat.S_ISREG(before.st_mode) or before.st_size != OBSERVER_BYTES:
                 raise ValueError('HOST_OBSERVER_DRIFT')
             source = stream.read(before.st_size + 1)
             if len(source) != before.st_size or _identity(before) != _identity(os.fstat(fd)):
