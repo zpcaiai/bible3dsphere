@@ -114,7 +114,9 @@ _HUMAN_GATE_AUTHORITY = {
 }
 
 
-def init_ai_formation_router(*, get_db, release_db, get_session_user, is_admin=None) -> None:
+def init_ai_formation_router(
+    *, get_db, release_db, get_session_user, is_admin=None, require_shared_policy: bool = False,
+) -> None:
     schema_catalog()
     _state.update(locals())
 
@@ -1485,7 +1487,7 @@ def _review_epochs_enabled(cur: RealDictCursor) -> bool:
     if schema["valid"] == 3 and schema["enabled"] == 7:
         return True
     configured = any(name + "_REVISION" in os.environ for name in _REVIEW_AUTHORITY_ENV.values())
-    if schema["present"] or schema["epoch_triggers"] or configured:
+    if schema["present"] or schema["epoch_triggers"] or configured or _state["require_shared_policy"]:
         raise HTTPException(status_code=409, detail="Reviewer authority schema requires reconciliation")
     return False
 
@@ -1500,14 +1502,81 @@ def _review_policy_revision(role: str) -> str | None:
     return raw if revision.int and str(revision) == raw else None
 
 
+def _current_reviewer_policy(
+    cur: RealDictCursor, *, acting_role: str | None = None,
+) -> dict[str, str]:
+    """Intersect this worker's configured generations with the shared transaction view."""
+    local = {
+        role: revision for role in _REVIEW_AUTHORITY_ENV
+        if (revision := _review_policy_revision(role)) is not None
+    }
+    unavailable = "Reviewer policy requires reconciliation"
+    if cur.connection.autocommit:
+        raise HTTPException(status_code=409, detail=unavailable)
+    # Hosted decisions always need the independent registry. Older standalone
+    # routers have no shared policy, but cannot ignore an installed registry.
+    if not _state["require_shared_policy"]:
+        cur.execute(
+            "SELECT pg_catalog.to_regnamespace('btps_authority') IS NOT NULL OR EXISTS ("
+            "SELECT FROM pg_catalog.pg_trigger WHERE tgname='btps_r1_shared_revision' "
+            "AND tgrelid=pg_catalog.to_regclass('sunday_school_ai_formation_content_reviews')) AS installed"
+        )
+        if not cur.fetchone()["installed"]:
+            return local
+    try:
+        cur.execute(
+            """
+            WITH expected(rel, trigger_name, handler, kind) AS (VALUES
+                ('public.sunday_school_ai_formation_content_reviews',
+                 'btps_r1_shared_revision','require_current_vote',7),
+                ('btps_authority.reviewer_history','record_policy_rotation','record_rotation',7),
+                ('btps_authority.reviewer_history','preserve_policy_history','record_rotation',58)
+            )
+            SELECT count(*) = 3
+               AND pg_catalog.to_regclass('sunday_school_ai_formation_content_reviews')
+                   = pg_catalog.to_regclass('public.sunday_school_ai_formation_content_reviews')
+               AND EXISTS (
+                   SELECT FROM pg_catalog.pg_proc p
+                    WHERE p.oid=pg_catalog.to_regprocedure('btps_authority.current_revisions()')
+                      AND p.provolatile='v' AND NOT p.prosecdef AND p.proretset
+               ) AS ready
+              FROM expected e
+              JOIN pg_catalog.pg_trigger t ON t.tgrelid=pg_catalog.to_regclass(e.rel)
+                   AND t.tgname=e.trigger_name AND t.tgtype=e.kind
+                   AND NOT t.tgisinternal AND t.tgenabled IN ('O','A')
+              JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid AND p.proname=e.handler
+                   AND p.pronamespace=pg_catalog.to_regnamespace('btps_authority') AND NOT p.prosecdef
+            """
+        )
+        if not cur.fetchone()["ready"]:
+            raise HTTPException(status_code=409, detail=unavailable)
+        # The invoker function owns the shared advisory lock through commit.
+        cur.execute("SELECT role_name,generation::text AS revision FROM btps_authority.current_revisions()")
+        rows = cur.fetchall()
+    except (LockNotAvailable, psycopg2.errors.InsufficientPrivilege,
+            psycopg2.errors.InvalidSchemaName, psycopg2.errors.UndefinedTable,
+            psycopg2.errors.UndefinedFunction, psycopg2.errors.ObjectNotInPrerequisiteState) as exc:
+        raise HTTPException(status_code=409, detail=unavailable) from exc
+    active = {row["role_name"]: row["revision"] for row in rows}
+    if len(active) != len(rows) or not active.keys() <= _REVIEW_AUTHORITY_ENV.keys():
+        raise HTTPException(status_code=409, detail=unavailable)
+    current = {role: value for role, value in local.items() if active.get(role) == value}
+    if acting_role is not None and acting_role not in current:
+        raise HTTPException(status_code=409, detail="Current reviewer policy revision required")
+    return current
+
+
 def _review_epoch_current(
     cur: RealDictCursor, row: dict[str, Any], locked_epochs: dict[str, str | None],
+    *, policy: dict[str, str] | None = None,
 ) -> bool:
     if row.get("epoch_required") is False:
-        return True
+        return not _state["require_shared_policy"]
     if row.get("epoch_required") is not True:
         return False
-    revision = _review_policy_revision(row["reviewer_role"])
+    if policy is None:
+        policy = _current_reviewer_policy(cur)
+    revision = policy.get(row["reviewer_role"])
     if not revision or str(row["reviewer_policy_revision"]) != revision or row["reviewer_epoch"] is None:
         return False
     email = row["reviewer_email"].strip()
@@ -1527,8 +1596,11 @@ def _review_epoch_current(
 def _effective_approvals(
     cur: RealDictCursor, reviews: list[dict[str, Any]], required: set[str], author: Any,
     *, check_admin: Callable[..., bool] | None = None, locked_epochs: dict[str, str | None] | None = None,
+    policy: dict[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     checker = check_admin if check_admin is not None else _state.get("is_admin")
+    if policy is None and any(row.get("epoch_required") is True for row in reviews):
+        policy = _current_reviewer_policy(cur)
     if locked_epochs is None:
         locked_epochs = {}
     normalized_author = author.strip().casefold() if isinstance(author, str) else ""
@@ -1552,7 +1624,7 @@ def _effective_approvals(
             and _authorized_email(email, _REVIEW_AUTHORITY_ENV[role])
             and bool(checker)
             and checker(email.strip(), cursor=cur)
-            and _review_epoch_current(cur, row, locked_epochs)
+            and _review_epoch_current(cur, row, locked_epochs, policy=policy)
         ):
             candidate_approvals[role] = row
     email_counts: dict[str, int] = {}
@@ -1643,7 +1715,9 @@ def _publication_approvals_current(cur, rows: list[dict[str, Any]]) -> set[tuple
 
     has_sequence = _review_has_event_seq(cur)
     sequence = "r.event_seq" if has_sequence else "NULL::bigint AS event_seq"
+    policy = None
     if _review_epochs_enabled(cur):
+        policy = _current_reviewer_policy(cur)
         if not has_sequence:
             raise HTTPException(status_code=409, detail="Review event ordering requires reconciliation")
         sequence += ",true AS epoch_required,r.reviewer_epoch,r.reviewer_policy_revision"
@@ -1687,7 +1761,8 @@ def _publication_approvals_current(cur, rows: list[dict[str, Any]]) -> set[tuple
         if ambiguous or any(review["decision"] in {"reject", "request_changes"} for review in latest):
             continue
         approvals = _effective_approvals(
-            cur, latest, required, row["created_by"], check_admin=current_admin, locked_epochs=locked_epochs,
+            cur, latest, required, row["created_by"], check_admin=current_admin,
+            locked_epochs=locked_epochs, policy=policy,
         )
         if required.issubset(approvals):
             allowed.add(key)
@@ -1751,15 +1826,20 @@ def review_content(content_id: str, version: str, body: ContentReviewCreate, req
                 body.decision, Json(body.reason_codes), body.note,
             ]
             previous_authority_lost = False
-            if _review_epochs_enabled(cur) and body.decision == "approve":
-                revision = _review_policy_revision(body.reviewer_role)
+            policy = None
+            if _review_epochs_enabled(cur):
+                policy = _current_reviewer_policy(cur, acting_role=body.reviewer_role)
+            if policy is not None and body.decision == "approve":
+                # A standalone legacy host also requires a revision for approvals.
+                # Its unversioned negative decisions confer no approval.
+                revision = policy.get(body.reviewer_role)
                 if not revision:
                     raise HTTPException(status_code=409, detail="Current reviewer policy revision required")
                 fields += ",reviewer_policy_revision"
                 values.append(revision)
                 if content["published_at"] is not None:
                     previous, ambiguous = _latest_reviews_state(cur, content_id, version, body.content_sha256)
-                    prior = _effective_approvals(cur, previous, required, content["created_by"])
+                    prior = _effective_approvals(cur, previous, required, content["created_by"], policy=policy)
                     previous_authority_lost = (
                         bool(ambiguous) or not required.issubset(prior)
                         or any(row["decision"] != "approve" for row in previous)
@@ -1773,7 +1853,7 @@ def review_content(content_id: str, version: str, body: ContentReviewCreate, req
             reviews, ambiguous_roles = _latest_reviews_state(cur, content_id, version, body.content_sha256)
             if body.reviewer_role in ambiguous_roles:
                 raise HTTPException(status_code=409, detail="Historical review timestamp ambiguity requires fresh review")
-            approvals = _effective_approvals(cur, reviews, required, content["created_by"])
+            approvals = _effective_approvals(cur, reviews, required, content["created_by"], policy=policy)
             distinct_reviewers = {row["reviewer_email"].strip().casefold() for row in approvals.values()}
             approved = (
                 bool(required)

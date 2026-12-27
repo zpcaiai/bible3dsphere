@@ -1792,6 +1792,7 @@ async def _initialize_runtime(app: FastAPI) -> None:
             release_db=_release_db,
             get_session_user=_get_session_user,
             is_admin=_is_admin,
+            require_shared_policy=True,
         )
         print('[routers] ai_formation router initialized', flush=True)
     except Exception as exc:
