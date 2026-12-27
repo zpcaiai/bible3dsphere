@@ -11,11 +11,14 @@ import re
 import uuid
 from typing import Any, get_args
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.routing import APIRoute
 import psycopg2
 from psycopg2.errors import LockNotAvailable
 from psycopg2.extras import Json, RealDictCursor, execute_values
 from pydantic import ValidationError
+from starlette.datastructures import MutableHeaders
+from starlette.types import Message, Receive, Scope, Send
 
 from ai_formation import BATCHES, MODULE_MANIFEST, TRACKS
 from ai_formation.catalog import RELEASE_GATES
@@ -70,7 +73,24 @@ from ai_formation.work_order_content import (
 )
 
 
-router = APIRouter(prefix="/api/v1/sunday-school/ai-formation", tags=["sunday-school-ai-formation"])
+class _FormationRoute(APIRoute):
+    """Keep private reads and handled errors out of HTTP caches."""
+
+    async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # FastAPI can replace a dependency's Response on validation or authorization failure.
+        async def send_no_store(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["Cache-Control"] = "no-store"
+            await send(message)
+
+        await super().handle(scope, receive, send_no_store)
+
+
+router = APIRouter(
+    prefix="/api/v1/sunday-school/ai-formation",
+    tags=["sunday-school-ai-formation"],
+    route_class=_FormationRoute,
+)
 _state: dict[str, Any] = {}
 _DB_STATES = {"draft", "active", "paused", "completed", "archived", "deleted"}
 _REVIEW_AUTHORITY_ENV = {
@@ -612,11 +632,7 @@ def delete_all_records(request: Request) -> dict[str, Any]:
         _release(conn)
 
 
-def _no_store_learner_response(response: Response) -> None:
-    response.headers["Cache-Control"] = "no-store"
-
-
-@router.get("/content", dependencies=[Depends(_no_store_learner_response)])
+@router.get("/content")
 def approved_content(
     request: Request,
     batch_id: str | None = Query(default=None, pattern=r"^(0[1-9]|1[0-2])$"),
@@ -1138,7 +1154,7 @@ def _scenario_start_replay(
     return replay
 
 
-@router.get("/scenarios", dependencies=[Depends(_no_store_learner_response)])
+@router.get("/scenarios")
 def list_scenarios(request: Request) -> dict[str, Any]:
     _require_enabled()
     user = _user(request)
@@ -1158,7 +1174,7 @@ def list_scenarios(request: Request) -> dict[str, Any]:
         _release(conn)
 
 
-@router.post("/scenarios/sessions", status_code=201, dependencies=[Depends(_no_store_learner_response)])
+@router.post("/scenarios/sessions", status_code=201)
 def start_scenario_session(body: ScenarioStartRequest, request: Request) -> dict[str, Any]:
     _require_enabled()
     user = _user(request)
@@ -1231,7 +1247,7 @@ def start_scenario_session(body: ScenarioStartRequest, request: Request) -> dict
         _release(conn)
 
 
-@router.post("/scenarios/sessions/{session_id}/choices", dependencies=[Depends(_no_store_learner_response)])
+@router.post("/scenarios/sessions/{session_id}/choices")
 def choose_scenario_path(session_id: uuid.UUID, body: ScenarioChoiceRequest, request: Request) -> dict[str, Any]:
     _require_enabled()
     user = _user(request)
