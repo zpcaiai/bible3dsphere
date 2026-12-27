@@ -1,0 +1,60 @@
+-- Run once in a fresh psql -X -w process. The database trigger owns locking
+-- and the parent check. INITIAL means no history, including disabled heads.
+\set ON_ERROR_STOP on
+\set QUIET on
+SET search_path = pg_catalog;
+SET lock_timeout = '5s';
+SET statement_timeout = '10s';
+
+-- A zero-row result fails \gset. Keep the checks and append in one statement.
+WITH required_guard(rel, trigger_name, handler, kind) AS (VALUES
+    ('btps_authority.reviewer_history', 'record_policy_rotation',
+        'btps_authority.record_rotation()', 7),
+    ('btps_authority.reviewer_history', 'preserve_policy_history',
+        'btps_authority.record_rotation()', 58),
+    ('public.sunday_school_ai_formation_content_reviews', 'btps_r1_shared_revision',
+        'btps_authority.require_current_vote()', 7),
+    ('public.sunday_school_ai_formation_content_reviews', 'btps_r1_review_stamp_epoch',
+        'public.btps_r1_stamp_review_epoch()', 7)
+), request AS (
+    SELECT :'reviewer_role'::text AS role_name,
+           NULLIF(:'expected_revision', 'INITIAL') AS parent,
+           :'operation'::text AS operation,
+           :'change_reference'::text AS change_reference
+)
+INSERT INTO btps_authority.reviewer_history
+    (reviewer_role, revision, previous_revision, enabled, change_reference)
+SELECT role_name, gen_random_uuid(), parent::uuid, operation = 'enable', change_reference
+FROM request
+WHERE current_database()::text = :'expected_database'
+  AND session_user::text = :'expected_operator'
+  AND current_user = session_user AND :'AUTOCOMMIT'::boolean
+  AND current_setting('session_replication_role') = 'origin'
+  AND operation IN ('enable', 'disable')
+  AND parent::uuid::text IS NOT DISTINCT FROM parent
+  AND NOT EXISTS (
+      SELECT FROM required_guard AS g
+      WHERE NOT EXISTS (
+          SELECT FROM pg_trigger AS t
+          WHERE t.tgrelid = to_regclass(g.rel)
+            AND t.tgname = g.trigger_name AND t.tgfoid = to_regprocedure(g.handler)
+            AND t.tgtype = g.kind AND NOT t.tgisinternal AND t.tgenabled IN ('O', 'A')
+      )
+  )
+RETURNING revision, pg_current_xact_id()::text AS xid
+\gset btps_written_
+
+-- The INSERT may still be inside a caller's open transaction. Read the row
+-- again and emit nothing unless PostgreSQL already committed this exact xid.
+SELECT json_build_object(
+    'transaction_id', :'btps_written_xid',
+    'database_name', current_database(), 'operator', recorded_by,
+    'backend_pid', pg_backend_pid(), 'reviewer_role', reviewer_role,
+    'previous_revision', previous_revision, 'revision', revision,
+    'enabled', enabled, 'change_reference', change_reference, 'recorded_at', recorded_at
+) AS receipt
+FROM btps_authority.reviewer_history
+WHERE revision = :'btps_written_revision'::uuid
+  AND pg_xact_status(:'btps_written_xid'::xid8) = 'committed'
+\gset btps_
+\echo :btps_receipt
