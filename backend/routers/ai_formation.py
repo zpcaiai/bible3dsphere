@@ -59,11 +59,15 @@ from ai_formation.qualification_engine import (
     compute_role_ai_precheck,
     evaluate_blind_protocol_gate,
     is_safety_special_case,
-    make_btps_content_id,
     make_work_order_slot_id,
     validate_blind_rating_verdict_coherence,
 )
 from ai_formation.spec_registry import SpecValidationError, resolve_schema, schema_catalog, validate_spec_payload
+from ai_formation.work_order_content import (
+    WORK_ORDER_IDENTITY_MATCH,
+    WorkOrderBindingConflict,
+    resolve_work_order_content_ids,
+)
 
 
 router = APIRouter(prefix="/api/v1/sunday-school/ai-formation", tags=["sunday-school-ai-formation"])
@@ -2175,10 +2179,16 @@ def sync_and_precheck_work_orders(body: WorkOrderSyncBatchRequest, request: Requ
             if conn.autocommit:
                 raise HTTPException(status_code=409, detail="Work-order sync requires an explicit database transaction")
             _require_current_admin(cur, admin["email"])
+            try:
+                bindings = resolve_work_order_content_ids(
+                    cur, ((item.asset_kind, item.asset_id, item.version, item.content_sha256) for item in body.items),
+                )
+            except WorkOrderBindingConflict as conflict:
+                raise HTTPException(status_code=409, detail=str(conflict)) from conflict
             for item in body.items:
                 if len(item.roles) != len(set(item.roles)):
                     raise HTTPException(status_code=422, detail="Duplicate roles in work-order sync item")
-                content_id = make_btps_content_id(item.asset_kind, item.asset_id)
+                content_id = bindings[item.asset_kind, item.asset_id, item.version]
                 case_subset = item.asset_kind == "cases"
                 safety_special = case_subset and is_safety_special_case(item.payload)
                 for role in item.roles:
@@ -2205,7 +2215,7 @@ def sync_and_precheck_work_orders(body: WorkOrderSyncBatchRequest, request: Requ
                     if existing and existing["content_sha256"] != item.content_sha256:
                         raise HTTPException(status_code=409, detail="Existing work-order slot has a different content_sha256")
                     cur.execute(
-                        "INSERT INTO sunday_school_ai_formation_review_work_orders"
+                        "INSERT INTO sunday_school_ai_formation_review_work_orders AS w "
                         "(slot_id,asset_kind,asset_id,content_id,content_version,content_sha256,required_role,"
                         "is_case_subset,is_safety_special,ai_precheck_status,ai_precheck_flags_json,"
                         "ai_precheck_sha256,ai_precheck_ran_at) "
@@ -2215,7 +2225,7 @@ def sync_and_precheck_work_orders(body: WorkOrderSyncBatchRequest, request: Requ
                         "ai_precheck_flags_json=EXCLUDED.ai_precheck_flags_json,"
                         "ai_precheck_sha256=EXCLUDED.ai_precheck_sha256,"
                         "ai_precheck_ran_at=NOW(),updated_at=NOW() "
-                        "WHERE sunday_school_ai_formation_review_work_orders.content_sha256=EXCLUDED.content_sha256 "
+                        f"WHERE {WORK_ORDER_IDENTITY_MATCH} "
                         "RETURNING slot_id",
                         (
                             slot_id,
@@ -2234,7 +2244,7 @@ def sync_and_precheck_work_orders(body: WorkOrderSyncBatchRequest, request: Requ
                     )
                     persisted = cur.fetchone()
                     if not persisted or persisted["slot_id"] != slot_id:
-                        raise HTTPException(status_code=409, detail="Existing work-order slot has a different content_sha256")
+                        raise HTTPException(status_code=409, detail="Existing work-order slot has a different content_sha256 or identity")
                     processed += 1
                     if packet["ai_precheck_status"] == "ADVISORY_RISK_FLAGGED":
                         flagged += 1
