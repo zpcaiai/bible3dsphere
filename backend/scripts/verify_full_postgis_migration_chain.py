@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 
 import psycopg2
 from psycopg2 import pool
+from psycopg2.extensions import parse_dsn
 
 BACKEND = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND))
@@ -27,18 +28,21 @@ from db_schema import init_db_postgresql
 from decision_support import SFDS_TABLES_SQL
 from mvfe.db.postgres import init_mvfe_tables
 from mvfe.db.graph_schema import MVFE_GRAPH_SCHEMA_SQL
+from scripts import verify_ai_formation_migrations as module_migrations
 
-
-AI_MIGRATION_VERSIONS = ("0238", "0239", "0240", "0241", "0251", "0252")
+AI_MIGRATION_VERSIONS = module_migrations.VERSIONS
 
 
 def _database_name(url: str) -> str:
-    return urlparse(url).path.lstrip("/").split("?", 1)[0]
+    return parse_dsn(url).get("dbname", "")
 
 
 def _require_disposable(url: str, confirmed: bool) -> None:
     name = _database_name(url).casefold()
-    if not confirmed or not any(marker in name for marker in ("gate", "test", "smoke", "staging")):
+    parsed = urlparse(url)
+    if (not confirmed or parsed.scheme not in {"postgres", "postgresql"}
+            or parsed.path.lstrip("/").casefold() != name
+            or not any(marker in name for marker in ("gate", "test", "smoke", "staging"))):
         raise SystemExit(
             "refusing migration rehearsal: use --confirm-disposable and a database "
             "name containing gate, test, smoke, or staging"
@@ -112,24 +116,9 @@ def _rollback_ai_migrations(url: str) -> dict[str, bool]:
     conn = psycopg2.connect(url)
     try:
         with conn.cursor() as cur:
-            for version in reversed(AI_MIGRATION_VERSIONS):
-                matches = sorted((MIGRATIONS_DIR / "rollback").glob(f"{version}_*.down.sql"))
-                if len(matches) != 1:
-                    raise RuntimeError(f"expected one rollback for {version}, found {len(matches)}")
-                cur.execute(matches[0].read_text(encoding="utf-8"))
-                cur.execute("DELETE FROM schema_migrations WHERE version=%s", (version,))
-            cur.execute(
-                "SELECT to_regclass('public.sunday_school_ai_formation_records'),"
-                "to_regclass('public.sunday_school_ai_formation_content'),"
-                "to_regclass('public.sunday_school_ai_formation_review_work_orders')"
-            )
-            records_table, content_table, work_orders_table = cur.fetchone()
+            rollback = module_migrations.rollback_module(cur, require_full=True)
         conn.commit()
-        return {
-            "recordsTableRemoved": records_table is None,
-            "contentTableRemoved": content_table is None,
-            "workOrdersTableRemoved": work_orders_table is None,
-        }
+        return rollback
     finally:
         conn.close()
 
@@ -156,6 +145,16 @@ def verify(url: str) -> dict:
     reapplied = run_migrations(url, strict=True)
     if [record.version for record in reapplied] != list(AI_MIGRATION_VERSIONS):
         raise RuntimeError(f"unexpected AI Formation reapply set: {[record.version for record in reapplied]}")
+    final_metrics = _query_metrics(url)
+    if final_metrics != metrics:
+        raise RuntimeError(f"AI Formation reapply changed metrics: {final_metrics}")
+    connection = psycopg2.connect(url)
+    try:
+        with connection.cursor() as cursor:
+            module_migrations._lock_installation(cursor, require_full=True)
+            module_migrations._assert_forward_state(cursor)
+    finally:
+        connection.close()
     migration_manifest_hash = hashlib.sha256("".join(
         hashlib.sha256(path.read_bytes()).hexdigest()
         for path in sorted(MIGRATIONS_DIR.glob("*.sql"))
@@ -171,12 +170,12 @@ def verify(url: str) -> dict:
         "strictIdempotentReapplyCount": len(second),
         "aiFormationRollback": rollback,
         "aiFormationReappliedVersions": [record.version for record in reapplied],
-        "metrics": _query_metrics(url),
+        "metrics": final_metrics,
         "startedAt": started.isoformat(),
         "completedAt": datetime.now(UTC).isoformat(),
         "result": "passed",
         "limitations": [
-            "All historical migrations were applied forward; migrations 0238-0241 and 0251-0252 have repository rollback SQL and were rolled back/reapplied.",
+            "All historical migrations were applied forward; migrations 0238-0241 and 0251-0254 have repository rollback SQL and were rolled back/reapplied.",
             "The database was disposable and contained no production data.",
         ],
     }
