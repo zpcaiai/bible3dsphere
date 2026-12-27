@@ -10,6 +10,11 @@ from pathlib import Path
 import sys
 import uuid
 
+if __package__:
+    from .audit_btps_checkout import OBSERVER_SHA256, load_owned_observer
+else:
+    from audit_btps_checkout import OBSERVER_SHA256, load_owned_observer
+
 IMAGES = {
     'sha256:cc0408abd84a3a3e33668170ce9018d8a562ce0d17b386a516c17e2f05ca81a9': '/usr/bin/python3',
     'sha256:48509526a6dec75c8a7110fe74a55d280c4e47d9446cb0d45069c5685e24c85b': '/usr/local/bin/python3',
@@ -170,14 +175,12 @@ def inventory(output: Path) -> int:
     elmos = Path('/Users/stephen/DevProjects/AIProjects/elmos')
     coord = elmos/'.ai-progress'
     expected_tools = {
-        elmos/'tooling/bytecode_owned_process.py': '0bfa862af945950fb845cddc730ba23d017e207c5e1e4d408b2c99d5960a0d7d',
         Path('/Users/stephen/.codex/visualizations/2026/12/03/01a23b3f-d3d3-7ba1-b8c3-c5542e653caa/v110/local-pg17/owned_pg17.py'):
             'b74f790135050835aec89ed407ba504af623117b870df2689d55c65ef26d5e61',
     }
     if any(hashlib.sha256(path.read_bytes()).hexdigest() != digest for path, digest in expected_tools.items()):
         raise RuntimeError('HOST_TOOLCHAIN_DRIFT')
-    sys.path.insert(0, str(elmos/'tooling'))
-    from bytecode_owned_process import observe_owned_phase
+    observe_owned_phase = load_owned_observer()
     sys.path.insert(0, str(elmos/'tools/elmos-vcdk'))
     from vcdk.slice_hard_constraints import check_host_resource_admission
     base = Path('/Users/stephen/.codex/visualizations/2026/12/03/01a23b3f-d3d3-7ba1-b8c3-c5542e653caa/v110')
@@ -187,6 +190,7 @@ def inventory(output: Path) -> int:
     process_fence = base/'native-process-fence.json'
     locks = []
     record = {'status': 'NOT_RUN', 'phases': [], 'images': [], 'source_acceptance': 'NOT_RUN',
+              'observer_sha256': OBSERVER_SHA256,
               'tests_ran': 0, 'certification': 'NOT_CERTIFIED',
               'program_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
     name = None

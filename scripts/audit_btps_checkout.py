@@ -4,16 +4,20 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from contextlib import ExitStack, contextmanager
+from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import stat
-import sys
+import threading
+from typing import Callable
 
 OBSERVER = Path('/Users/stephen/DevProjects/AIProjects/elmos/tooling/bytecode_owned_process.py')
-OBSERVER_SHA256 = '0bfa862af945950fb845cddc730ba23d017e207c5e1e4d408b2c99d5960a0d7d'
+# elmos 08b632fd9c, tooling/bytecode_owned_process.py. Only the POSIX path is qualified.
+OBSERVER_SHA256 = '93ed9723f35608ce2de29affe1d824abff42c9ac8760f27f3bab48b9afd27736'
+_OBSERVER_LOCK = threading.Lock()
 GIT = '/usr/bin/git'
 R1_BASE_COMMIT = '1c85c2d02cc23d50815d7e09f04a81a78d1fe41f'
 R1_ROUTER_PATH = 'backend/routers/ai_formation.py'
@@ -23,6 +27,32 @@ R1_ROUTER_BYTES = 49321
 
 def _identity(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+@lru_cache(maxsize=1)
+def _pinned_observer(source: bytes) -> Callable[..., dict]:
+    # Retain the helper's unreconciled process groups across repeated observations.
+    if hashlib.sha256(source).hexdigest() != OBSERVER_SHA256:
+        raise ValueError('HOST_OBSERVER_DRIFT')
+    namespace = {'__name__': 'btps_pinned_observer', '__file__': str(OBSERVER)}
+    exec(compile(source, str(OBSERVER), 'exec', dont_inherit=True), namespace)
+    return namespace['observe_owned_phase']
+
+
+def load_owned_observer() -> Callable[..., dict]:
+    """Recheck the file on every call. Never import a cached module or reopen it after hashing."""
+    if os.name != 'posix' or OBSERVER != OBSERVER.resolve(strict=True):
+        raise ValueError('HOST_OBSERVER_DRIFT')
+    with _OBSERVER_LOCK:
+        fd = os.open(OBSERVER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            before = os.fstat(fd)
+            if not stat.S_ISREG(before.st_mode) or before.st_size > 1024 * 1024:
+                raise ValueError('HOST_OBSERVER_DRIFT')
+            source = stream.read(before.st_size + 1)
+            if len(source) != before.st_size or _identity(before) != _identity(os.fstat(fd)):
+                raise ValueError('HOST_OBSERVER_DRIFT')
+        return _pinned_observer(source)
 
 
 def _index_flags(raw):
@@ -181,14 +211,12 @@ def inspect_checkout(repository, expected_commit, output, *, require_r1_baseline
         raise ValueError('CANONICAL_REPOSITORY_DIRECTORY_REQUIRED')
     if output != output.resolve() or output.exists() or output.is_relative_to(root):
         raise ValueError('FRESH_CANONICAL_OUTPUT_OUTSIDE_REPOSITORY_REQUIRED')
-    if hashlib.sha256(OBSERVER.read_bytes()).hexdigest() != OBSERVER_SHA256:
-        raise ValueError('HOST_OBSERVER_DRIFT')
-    sys.path.insert(0, str(OBSERVER.parent))
-    from bytecode_owned_process import observe_owned_phase
+    observe_owned_phase = load_owned_observer()
 
     output.mkdir(mode=0o700)
     phases, problems = [], []
     result = {'status': 'BLOCK', 'repository': str(root), 'expected_commit': expected_commit,
+              'observer_sha256': OBSERVER_SHA256,
               'source_index_rechecked': False, 'source_index_stable': False, 'source_index_problem': 'NOT_CHECKED',
               'problems': problems, 'phases': phases, 'r1_01_acceptance': 'NOT_RUN',
               'native_execution': 'NOT_RUN', 'release_gate': 'BLOCK', 'certification': 'NOT_CERTIFIED',
