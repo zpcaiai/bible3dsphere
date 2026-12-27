@@ -80,6 +80,8 @@ class _FormationRoute(APIRoute):
         # FastAPI can replace a dependency's Response on validation or authorization failure.
         async def send_no_store(message: Message) -> None:
             if message["type"] == "http.response.start":
+                # ASGI permits an omitted header list. Starlette expects the key.
+                message.setdefault("headers", [])
                 MutableHeaders(scope=message)["Cache-Control"] = "no-store"
             await send(message)
 
