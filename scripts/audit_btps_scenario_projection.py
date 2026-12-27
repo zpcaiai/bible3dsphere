@@ -16,7 +16,8 @@ import audit_btps_cases as cases_audit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'backend'))
 from fastapi import HTTPException
-from routers.ai_formation import make_btps_content_id, project_practice_case_contract
+from ai_formation.qualification_engine import make_btps_content_id
+from routers.ai_formation import project_practice_case_contract
 
 require = cases_audit.require
 
