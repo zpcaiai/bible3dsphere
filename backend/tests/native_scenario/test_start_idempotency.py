@@ -33,7 +33,8 @@ def prepared(actor):
                   'trigger': 'Synthetic test only', 'formation_tension': 'Synthetic test only',
                   'safe_outcomes': ['observe'], 'audience': ['adult']} for i in range(2)]
     content = {'scenarios': scenarios}
-    digest = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+    canonical = json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    digest = hashlib.sha256(canonical.encode('utf-8')).hexdigest()
     content_id = 'synthetic-start-'+nonce
     with closing(database()) as conn, conn.cursor() as cur:
         cur.execute('INSERT INTO sunday_school_ai_formation_content '

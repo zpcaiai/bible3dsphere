@@ -150,6 +150,15 @@ class ScenarioSessionV1(StrictModel):
     personality_profile_generated: Literal[False] = False
 
 
+class PracticeCaseSourceV1(StrictModel):
+    content_id: str = Field(min_length=1)
+    content_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class PracticeCaseSessionV1(ScenarioSessionV1):
+    practice_case_source: PracticeCaseSourceV1
+
+
 class TwinConsentV1(StrictModel):
     version: Literal["1.0.0"] = "1.0.0"
     selected_domains: list[Literal["attention", "habits", "relationships", "formation_reviews"]] = Field(min_length=1, max_length=4)

@@ -31,11 +31,24 @@ GATES = (
     "content_quality", "skill_evals", "rollback_rehearsal",
 )
 HUMAN_GATE_REASON = "authorized staging/production review required"
+# Keep the report-only CLI usable without a database driver. The integration
+# test compares this list to both native operator paths.
+MIGRATION_STEMS = (
+    "0238_sunday_school_ai_formation_batches_01_12",
+    "0239_ai_formation_production_workflows",
+    "0240_ai_formation_reviewed_asset_catalog",
+    "0241_ai_formation_five_role_content_review",
+    "0251_btps_r1_review_order",
+    "0252_btps_r1_human_qualification_and_blind_eval",
+    "0253_btps_r1_reviewer_uniqueness",
+    "0254_btps_r1_reviewer_epoch",
+)
 
 
 def artifact_files() -> list[Path]:
     files = [
         BACKEND / "routers" / "ai_formation.py",
+        BACKEND / "core" / "migrations.py",
         BACKEND / "requirements.txt",
         BACKEND / "scripts" / "generate_ai_formation_local_evidence.py",
         BACKEND / "scripts" / "generate_ai_formation_content_review.py",
@@ -57,22 +70,9 @@ def artifact_files() -> list[Path]:
         path for path in (BACKEND / "ai_formation").rglob("*")
         if path.is_file() and "__pycache__" not in path.parts
     )
-    files.extend(BACKEND / "migrations" / name for name in (
-        "0238_sunday_school_ai_formation_batches_01_12.sql",
-        "0239_ai_formation_production_workflows.sql",
-        "0240_ai_formation_reviewed_asset_catalog.sql",
-        "0241_ai_formation_five_role_content_review.sql",
-        "0251_btps_r1_review_order.sql",
-        "0252_btps_r1_human_qualification_and_blind_eval.sql",
-    ))
-    files.extend(BACKEND / "migrations" / "rollback" / name for name in (
-        "0238_sunday_school_ai_formation_batches_01_12.down.sql",
-        "0239_ai_formation_production_workflows.down.sql",
-        "0240_ai_formation_reviewed_asset_catalog.down.sql",
-        "0241_ai_formation_five_role_content_review.down.sql",
-        "0251_btps_r1_review_order.down.sql",
-        "0252_btps_r1_human_qualification_and_blind_eval.down.sql",
-    ))
+    for stem in MIGRATION_STEMS:
+        files.append(BACKEND / "migrations" / f"{stem}.sql")
+        files.append(BACKEND / "migrations" / "rollback" / f"{stem}.down.sql")
     return sorted(set(files), key=lambda path: str(path))
 
 
@@ -169,7 +169,7 @@ def collect_local_evidence(*, database_url: str, artifact_hash: str) -> list[dic
     generated_at = datetime.now(UTC).isoformat()
     evidence = {gate: not_run_evidence(gate, artifact_hash, generated_at) for gate in GATES}
     # Rehearse forward/rollback/re-forward inside a rolled-back transaction
-    # before the integration suite populates immutable 0251/0252 review rows.
+    # before the integration suite populates immutable review and work-order history.
     evidence["rollback_rehearsal"] = run_gate_command(
         gate="rollback_rehearsal",
         args=[

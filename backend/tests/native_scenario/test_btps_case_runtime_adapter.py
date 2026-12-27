@@ -412,6 +412,80 @@ def test_real_btps_case_rows_stay_blocked_across_content_scenarios_sessions_and_
         _emit_postimage(database, "real_btps_case_blocked", cid, ver)
 
 
+@pytest.mark.parametrize("collision_kind", ["cases", "scenario-runtime-scenarios.seed"])
+def test_learner_routes_reject_ambiguous_scenario_identity(
+    case_runtime_service, actors, isolated_rate_limits, collision_kind,
+):
+    client, database, _, _ = case_runtime_service
+    _, _, learners = actors
+    email, headers, _ = learners["adult_learner"]
+    _, teen_headers, _ = learners["teen_learner"]
+    case_id = "SYN-IDENTITY-" + uuid.uuid4().hex[:10].upper()
+    scenario_id = case_id.lower()
+    original_id = "curriculum.batch10.case." + scenario_id
+    collision_id = "curriculum.batch10.collision." + scenario_id
+    original = _synthetic_approved_case(case_id)
+    if collision_kind == "cases":
+        collision = _synthetic_approved_case(scenario_id)
+    else:
+        collision = {"scenarios": [{
+            "id": scenario_id, "title": "Synthetic legacy collision", "trigger": "Synthetic workflow",
+            "formation_tension": "Existing-scenario identity collision", "audience": ["adult"],
+            "safe_outcomes": ["skip"],
+        }]}
+    initial_request = {"scenario_id": scenario_id, "idempotency_key": f"unique-{uuid.uuid4().hex}"}
+    rejected_request = {"scenario_id": scenario_id, "idempotency_key": f"collision-{uuid.uuid4().hex}"}
+
+    def snapshot():
+        with closing(database()) as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT pg_backend_pid(), "
+                "ARRAY(SELECT to_jsonb(r) FROM sunday_school_ai_formation_records r "
+                "WHERE email=%s AND idempotency_key=ANY(%s) ORDER BY id), "
+                "ARRAY(SELECT to_jsonb(a) FROM sunday_school_ai_formation_audit a "
+                "WHERE email=%s AND action LIKE 'scenario.%%' ORDER BY id)",
+                (email, [initial_request["idempotency_key"], rejected_request["idempotency_key"]], email),
+            )
+            pid, records, audits = cur.fetchone()
+            return pid, {"records": records, "audits": audits}
+
+    with _inserted_case_row(database, content_id=original_id, version="1", payload=original,
+                            review_status="approved", published=True):
+        opened = client.post(f"{BASE}/scenarios/sessions", headers=headers, json=initial_request)
+        assert opened.status_code == 201, opened.text
+        assert opened.json()["scenario"]["contentId"] == original_id
+        session_id = opened.json()["session"]["id"]
+        choice_url = f"{BASE}/scenarios/sessions/{session_id}/choices"
+        choice_body = {"choice": "complete", "expected_revision": 1}
+        _, before = snapshot()
+        with _inserted_case_row(database, content_id=collision_id, version="1", content_kind=collision_kind,
+                                payload=collision, review_status="approved", published=True):
+            catalog = client.get(f"{BASE}/scenarios", headers=headers)
+            start = client.post(f"{BASE}/scenarios/sessions", headers=headers, json=rejected_request)
+            choice = client.post(choice_url, headers=headers, json=choice_body)
+            teen_catalog = client.get(f"{BASE}/scenarios", headers=teen_headers)
+            pid, after = snapshot()
+            statuses = [catalog.status_code, start.status_code, choice.status_code]
+            print("GOV06_CASE_POSTIMAGE " + json.dumps({
+                "label": "scenario_identity_collision_" + collision_kind, "backend_pid": pid,
+                "statuses": statuses, "unchanged": after == before,
+                "before_sha256": _digest(before), "after_sha256": _digest(after),
+            }, sort_keys=True), flush=True)
+            assert statuses == [409, 409, 409]
+            assert all(response.json() == {"detail": UNAVAILABLE} for response in (catalog, start, choice))
+            assert pid > 0 and after == before
+            assert teen_catalog.status_code == 200
+            assert all(row["id"] != scenario_id for row in teen_catalog.json()["scenarios"])
+
+        resolved = client.get(f"{BASE}/scenarios", headers=headers)
+        assert resolved.status_code == 200
+        assert [row["contentId"] for row in resolved.json()["scenarios"] if row["id"] == scenario_id] == [original_id]
+        retry = client.post(f"{BASE}/scenarios/sessions", headers=headers, json=rejected_request)
+        assert retry.status_code == 201 and retry.json()["scenario"]["contentId"] == original_id
+        advanced = client.post(choice_url, headers=headers, json=choice_body)
+        assert advanced.status_code == 200 and advanced.json()["session"]["revision"] == 2
+
+
 def test_authorized_non_btps_practice_case_runs_end_to_end_lifecycle_and_auto_retires(
     case_runtime_service, actors, isolated_rate_limits, monkeypatch
 ):

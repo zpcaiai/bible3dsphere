@@ -8,7 +8,6 @@ limiter 与 main.py 一样直接取自 core.ratelimit（同一实例，装饰期
 """
 import asyncio
 import hmac
-import random
 import time
 from typing import Literal
 from urllib.parse import urlsplit
@@ -284,7 +283,7 @@ async def email_send_code(request: Request, payload: EmailSendCodeRequest):
         if existing and existing['expires'] - 240 > time.time():
             raise HTTPException(status_code=429, detail='Please wait before requesting another code')
 
-    code = f'{random.randint(0, 999999):06d}'
+    code = _generate_code()
     expires = time.time() + 300  # 5 minutes
     with _CODE_LOCK:
         _CODE_STORE[email] = {'code': code, 'expires': expires}
@@ -298,7 +297,6 @@ async def email_send_code(request: Request, payload: EmailSendCodeRequest):
 
     # If no email service is configured at all, show dev_code for local testing
     if not _email_service_ready():
-        print(f'[auth][DEV] verification code for {email}: {code}', flush=True)
         # Only expose the code to the client in explicit local/dev mode; never in production.
         if _ALLOW_DEV_AUTH_CODE:
             return {'ok': True, 'dev_code': code}
@@ -349,7 +347,8 @@ def _needs_bearer_token_in_body(request: Request, session_transport: str = 'cook
         return False
     try:
         origin_host = urlsplit(origin).netloc.lower()
-    except Exception:
+    except ValueError:
+        # A malformed Origin cannot opt a browser into bearer transport.
         return False
     own_host = (request.headers.get('x-forwarded-host') or request.headers.get('host') or '').strip().lower()
     if not origin_host or not own_host:
@@ -471,7 +470,6 @@ async def email_send_reset_code(request: Request, payload: EmailSendCodeRequest)
 """
 
     if not _email_service_ready():
-        print(f'[auth][DEV] reset verification code for {email}: {code}', flush=True)
         # Only expose the code to the client in explicit local/dev mode; never in production.
         if _ALLOW_DEV_AUTH_CODE:
             return {'ok': True, 'dev_code': code}

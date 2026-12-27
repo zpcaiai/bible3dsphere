@@ -175,6 +175,134 @@ def test_latest_denied_context_does_not_reuse_an_older_confirmation(managed):
     assert_denied(response, 'Stored learner consent requires correction', before, image(database, email))
 
 
+@pytest.mark.parametrize(('transition', 'inactive'), [
+    ('pause', 'paused'), ('archive', 'archived'), ('complete', 'completed'),
+])
+def test_inactive_latest_context_blocks_learner_use_without_fallback(managed, transition, inactive):
+    client, database, email, headers, ids, _, older_context, session_id = managed
+    newest = save(client, headers, context('7_12'))
+    path = BASE+'/records/'+newest+'/transition'
+    reply = client.post(path, headers=headers, json={'transition': transition, 'expected_revision': 1})
+    assert reply.status_code == 200 and reply.json()['record']['status'] == inactive
+    before = image(database, email)
+    records = {row['id']: row for row in before[0]}
+    assert records[older_context]['status'] == 'active' and records[newest]['status'] == inactive
+    start = {'scenario_id': ids['elementary'], 'retention_days': 1,
+             'idempotency_key': records[session_id]['idempotency_key']}
+
+    content = client.get(BASE+'/content?batch_id=10', headers=headers)
+    scenarios = client.get(BASE+'/scenarios', headers=headers)
+    fresh = client.post(BASE+'/scenarios/sessions', headers=headers,
+                        json=dict(start, idempotency_key='inactive-'+uuid.uuid4().hex))
+    retry = client.post(BASE+'/scenarios/sessions', headers=headers, json=start)
+    choice = choose(managed)
+    after = image(database, email)
+    statuses = [response.status_code for response in (content, scenarios, fresh, retry, choice)]
+    hidden = content.json().get('content') == [] and scenarios.json().get('scenarios') == []
+    print('INACTIVE_LEARNER_CONTEXT_POSTIMAGE '+json.dumps({
+        'transition': transition, 'context_state': inactive, 'statuses': statuses,
+        'hidden': hidden, 'unchanged': before == after,
+    }, sort_keys=True), flush=True)
+    assert statuses == [200, 200, 409, 409, 409]
+    assert hidden and content.json()['contextRequired'] is True and scenarios.json()['contextRequired'] is True
+    assert all(response.json()['detail'] == 'Saved learner context is required before scenarios'
+               for response in (fresh, retry, choice))
+    assert before == after
+
+    if transition == 'pause':
+        resumed = client.post(path, headers=headers, json={'transition': 'resume', 'expected_revision': 2})
+        assert resumed.status_code == 200 and resumed.json()['record']['status'] == 'active'
+        current = image(database, email)
+        assert_progress(managed, choose(managed), current, image(database, email), 'observe')
+    else:
+        assert_progress(managed, choose(managed, 'skip'), after, image(database, email), 'skip')
+
+
+@pytest.mark.parametrize('conflict', ['age', 'status'])
+def test_equal_latest_context_timestamps_do_not_grant_learner_authority(managed, conflict):
+    client, database, email, headers, ids, _, first, session_id = managed
+    second = save(client, headers, context('adult' if conflict == 'age' else '7_12'))
+    if conflict == 'status':
+        paused = client.post(BASE+'/records/'+second+'/transition', headers=headers,
+                             json={'transition': 'pause', 'expected_revision': 1})
+        assert paused.status_code == 200 and paused.json()['record']['status'] == 'paused'
+    with closing(database()) as conn, conn.cursor() as cur:
+        cur.execute('UPDATE sunday_school_ai_formation_records SET updated_at=statement_timestamp() '
+                    'WHERE tenant_id=%s AND email=%s AND id IN (%s,%s) RETURNING updated_at,pg_backend_pid()',
+                    ('personal:'+email, email, first, second))
+        observations = cur.fetchall()
+        assert len(observations) == 2 and observations[0] == observations[1] and observations[0][1] > 0
+        conn.commit()
+
+    before = image(database, email)
+    start = {'scenario_id': ids['elementary'], 'retention_days': 1,
+             'idempotency_key': next(row['idempotency_key'] for row in before[0] if row['id'] == session_id)}
+    responses = [
+        client.get(BASE+'/content?batch_id=10', headers=headers),
+        client.get(BASE+'/scenarios', headers=headers),
+        client.post(BASE+'/scenarios/sessions', headers=headers,
+                    json=dict(start, idempotency_key='tie-'+uuid.uuid4().hex)),
+        client.post(BASE+'/scenarios/sessions', headers=headers, json=start),
+        choose(managed),
+    ]
+    after = image(database, email)
+    statuses = [response.status_code for response in responses]
+    print('AMBIGUOUS_LEARNER_CONTEXT_POSTIMAGE '+json.dumps({
+        'conflict': conflict, 'backend_pid': observations[0][1], 'statuses': statuses, 'unchanged': before == after,
+    }, sort_keys=True), flush=True)
+    assert statuses == [409, 409, 409, 409, 409]
+    assert all(response.json() == {'detail': 'Stored learner context order requires correction'}
+               for response in responses)
+    assert before == after
+
+    if conflict == 'status':
+        assert_progress(managed, choose(managed, 'safety_interrupt'), after, image(database, email), 'safety_interrupt')
+    else:
+        save(client, headers, context('7_12'))
+        current = image(database, email)
+        assert_progress(managed, choose(managed), current, image(database, email), 'observe')
+
+
+@pytest.mark.parametrize(('age_band', 'age_alias'), [
+    pytest.param('7_12', 'adult', id='child-conflict'),
+    pytest.param('adult', '7_12', id='adult-conflict'),
+    pytest.param('7_12', None, id='null-conflict'),
+    pytest.param('7_12', '7_12', id='matching'),
+])
+def test_saved_age_aliases_must_agree_before_granting_learner_authority(managed, age_band, age_alias):
+    client, database, email, headers, ids, _, context_id, session_id = managed
+    stored = dict(context(age_band), ageBand=age_alias)
+    replace(database, email, context_id, stored)
+    before = image(database, email)
+    original_key = next(row['idempotency_key'] for row in before[0] if row['id'] == session_id)
+    start_path = BASE+'/scenarios/sessions'
+    content = client.get(BASE+'/content?batch_id=10', headers=headers)
+    scenarios = client.get(BASE+'/scenarios', headers=headers)
+    fresh = client.post(start_path, headers=headers, json={
+        'scenario_id': ids['adult' if age_band == 'adult' else 'elementary'],
+        'idempotency_key': 'age-alias-'+uuid.uuid4().hex, 'retention_days': 1,
+    })
+    retry = client.post(start_path, headers=headers, json={
+        'scenario_id': ids['elementary'], 'idempotency_key': original_key, 'retention_days': 1,
+    })
+    choice = choose(managed)
+    after = image(database, email)
+    responses = (content, scenarios, fresh, retry, choice)
+    statuses = [response.status_code for response in responses]
+    print('LEARNER_AGE_ALIAS_POSTIMAGE '+json.dumps({
+        'age_band': age_band, 'ageBand': age_alias, 'statuses': statuses, 'unchanged': after == before,
+    }, sort_keys=True), flush=True)
+    if age_alias == age_band:
+        assert statuses == [200, 200, 201, 201, 200]
+        assert content.json()['ageBand'] == age_band and scenarios.json()['scenarios'][0]['id'] == ids['elementary']
+        assert retry.json()['idempotentReplay'] is True and retry.json()['session']['id'] == session_id
+        assert choice.json()['session']['revision'] == 2
+    else:
+        assert statuses == [409, 409, 409, 409, 409]
+        assert all(response.json() == {'detail': 'Stored learner audience requires correction'} for response in responses)
+        assert before == after
+
+
 def test_explicit_context_correction_restores_existing_managed_session(managed):
     client, database, email, headers, _, _, context_id, _ = managed
     with changed(managed, 'consent_withdrawn'):

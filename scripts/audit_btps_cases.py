@@ -44,20 +44,7 @@ def parse_csv(raw, header, expected_rows):
 
 
 def load_case_sources(archive, recovered):
-    # Keep SOURCE01's original behavior and full 857-payload qualification intact.
-    base = core.audit(archive, recovered)
-    manifest, supplied = core.load_source(archive)
-    payloads = dict(supplied)
-    # Validate the exact recovery bytes consumed here, avoiding validation/read-use
-    # splits if the caller changes an export between the two independent reads.
-    for row in core.export_rows(recovered, 207):
-        require(isinstance(row, dict), 'Invalid recovery row')
-        key = core.identity(row.get('asset_kind'), row.get('asset_id'), row.get('version'))
-        require(key in manifest and key not in payloads, 'Unknown/duplicate recovery identity')
-        require(row.get('content_sha256') == manifest[key], 'Recovery digest mismatch')
-        require(core.valid_digest(row.get('source_package_sha256')), 'Missing recovery source digest')
-        core.check_payload(key, row.get('payload'), manifest[key])
-        payloads[key] = row['payload']
+    base, manifest, payloads = core.inspect_source(archive, recovered)
     require(set(payloads) == set(manifest), 'Incomplete original payload recovery')
     latest = {}
     for key in manifest:
@@ -77,6 +64,7 @@ def load_case_sources(archive, recovered):
         index_raw = package.read(core.ASSETS + 'CASE_INDEX.csv')
         work_raw = package.read(core.ASSETS + 'case-review-work-orders.csv')
     return {'core_result': base, 'cases': cases, 'topics': topics,
+            'case_versions': {key[1:]: payload for key, payload in payloads.items() if key[0] == 'cases'},
             'index': parse_csv(index_raw, INDEX_HEADER, 300),
             'work_orders': parse_csv(work_raw, WORK_HEADER, 1500),
             'source_csv_sha256': {'CASE_INDEX.csv': core.digest(index_raw),

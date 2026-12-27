@@ -19,8 +19,10 @@ from collections import Counter
 from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 from typing import Any
 import zipfile
 
@@ -44,6 +46,7 @@ from ai_formation.qualification_engine import (
     is_safety_special_case,
     make_btps_content_id,
 )
+from ai_formation.work_order_content import WORK_ORDER_IDENTITY_MATCH, resolve_work_order_content_ids
 
 
 def load_all_latest_payloads(archive: Path, recovered: Path) -> tuple[dict[str, Any], dict[tuple[str, str], tuple[int, str, dict[str, Any]]]]:
@@ -55,13 +58,7 @@ def load_all_latest_payloads(archive: Path, recovered: Path) -> tuple[dict[str, 
         work_sources["asset_orders"],
         work_sources["holdout_orders"],
     )
-    manifest, supplied = core.load_source(archive)
-    all_payloads = dict(supplied)
-    for row in core.export_rows(recovered, 207):
-        key = core.identity(row.get("asset_kind"), row.get("asset_id"), row.get("version"))
-        core.require(key in manifest and key not in all_payloads, "Invalid or duplicate recovered payload")
-        core.check_payload(key, row.get("payload"), manifest[key])
-        all_payloads[key] = row["payload"]
+    _, manifest, all_payloads = core.inspect_source(archive, recovered)
     core.require(len(all_payloads) == 857, "Expected all 857 payloads")
 
     latest_keys = review_orders_audit.latest_manifest(manifest)
@@ -175,9 +172,17 @@ def execute_qualification_automation(
                     backend_pid, pg_ver = cur.fetchone()
                     core.require(170000 <= pg_ver < 180000, "PostgreSQL 17 is required for DB persistence")
 
+                    bindings = resolve_work_order_content_ids(
+                        cur,
+                        ((row["asset_kind"], row["asset_id"], row["content_version"], row["content_sha256"])
+                         for row in prechecked_rows),
+                    )
+                    for row in prechecked_rows:
+                        row["content_id"] = bindings[row["asset_kind"], row["asset_id"], row["content_version"]]
+
                     execute_batch(
                         cur,
-                        "INSERT INTO sunday_school_ai_formation_review_work_orders"
+                        "INSERT INTO sunday_school_ai_formation_review_work_orders AS w "
                         "(slot_id,asset_kind,asset_id,content_id,content_version,content_sha256,required_role,"
                         "is_case_subset,is_safety_special,ai_precheck_status,ai_precheck_flags_json,"
                         "ai_precheck_sha256,ai_precheck_ran_at) "
@@ -188,13 +193,35 @@ def execute_qualification_automation(
                         "ai_precheck_status=EXCLUDED.ai_precheck_status,"
                         "ai_precheck_flags_json=EXCLUDED.ai_precheck_flags_json,"
                         "ai_precheck_sha256=EXCLUDED.ai_precheck_sha256,"
-                        "ai_precheck_ran_at=NOW(),updated_at=NOW()",
+                        "ai_precheck_ran_at=NOW(),updated_at=NOW() "
+                        f"WHERE {WORK_ORDER_IDENTITY_MATCH}",
                         [
                             {**r, "flags_json": Json(r["ai_precheck_flags"])}
                             for r in prechecked_rows
                         ],
                         page_size=250,
                     )
+
+                    # execute_batch exposes only its last statement's rowcount.
+                    # Check every expected binding while the UPSERT row locks are
+                    # still held, before writing a protocol or committing anything.
+                    cur.execute(
+                        "SELECT slot_id,asset_kind,asset_id,content_id,content_version,content_sha256,"
+                        "required_role,ai_precheck_sha256 FROM sunday_school_ai_formation_review_work_orders "
+                        "WHERE slot_id=ANY(%s::text[])",
+                        ([r["slot_id"] for r in prechecked_rows],),
+                    )
+                    observed = sorted(cur.fetchall())
+                    expected = sorted(
+                        (r["slot_id"], r["asset_kind"], r["asset_id"], r["content_id"], r["content_version"],
+                         r["content_sha256"], r["required_role"], r["ai_precheck_sha256"])
+                        for r in prechecked_rows
+                    )
+                    core.require(
+                        observed == expected,
+                        "Existing work-order slot has a different content_sha256, identity or precheck",
+                    )
+                    binding_digest = sha256_text(canonical_json([row[:-1] for row in observed]))
 
                     cur.execute(
                         "SELECT committee_status, candidate_commit, model_config_ref, sampling_seed "
@@ -309,6 +336,7 @@ def execute_qualification_automation(
             "persisted": True,
             "pg_backend_pid": backend_pid,
             "work_orders_persisted": wo_total,
+            "work_order_bindings_sha256": binding_digest,
             "work_orders_prechecked": wo_prechecked,
             "work_orders_human_approved": wo_approved,
             "blind_slots_persisted": bs_total,
@@ -369,6 +397,24 @@ def execute_qualification_automation(
     }
 
 
+def require_fresh_report(output: Path) -> None:
+    try:
+        output.lstat()
+    except FileNotFoundError:
+        return
+    raise FileExistsError("OUTPUT_REPORT_ALREADY_EXISTS")
+
+
+def write_fresh_report(output: Path, encoded: str) -> None:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=".btps-preaudit-",
+                                     dir=output.parent) as staged:
+        staged.write(encoded)
+        staged.flush()
+        os.fsync(staged.fileno())
+        os.link(staged.name, output, follow_symlinks=False)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
@@ -377,9 +423,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--protocol-id", default="btps-r1-holdout-200-v1")
     parser.add_argument("--sampling-seed", type=int, default=20261206)
     parser.add_argument("--database-url", default=None)
-    parser.add_argument("--output-report", type=Path, default=None)
+    parser.add_argument("--output-report", type=Path, default=None, help="Create a new JSON report without replacing files")
     args = parser.parse_args(argv)
     try:
+        if args.output_report is not None:
+            require_fresh_report(args.output_report)
         report = execute_qualification_automation(
             archive=args.archive,
             recovered=args.recovered_export,
@@ -394,8 +442,13 @@ def main(argv: list[str] | None = None) -> int:
 
     encoded = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     if args.output_report is not None:
-        args.output_report.parent.mkdir(parents=True, exist_ok=True)
-        args.output_report.write_text(encoded, encoding="utf-8")
+        try:
+            write_fresh_report(args.output_report, encoded)
+        except OSError as exc:
+            print(json.dumps({"status": "REPORT_WRITE_FAILED", "error": str(exc),
+                              "database_persisted": report["database_persistence"]["persisted"],
+                              "release_gate": "BLOCK"}), file=sys.stderr)
+            return 1
     sys.stdout.write(encoded)
     return 0
 

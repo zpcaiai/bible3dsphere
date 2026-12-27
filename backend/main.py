@@ -4,7 +4,6 @@ import hmac
 import ipaddress
 import json
 import os
-import random
 import re
 import secrets
 import smtplib
@@ -239,7 +238,7 @@ CODE_TTL_SECONDS = 600  # 10 minutes for reset codes
 # Code generation helper
 def _generate_code() -> str:
     """Generate a 6-digit verification code."""
-    return f'{random.randint(0, 999999):06d}'
+    return f'{secrets.randbelow(1_000_000):06d}'
 
 
 def _load_json_file(path: Path, default):
@@ -1792,6 +1791,7 @@ async def _initialize_runtime(app: FastAPI) -> None:
             release_db=_release_db,
             get_session_user=_get_session_user,
             is_admin=_is_admin,
+            require_shared_policy=True,
         )
         print('[routers] ai_formation router initialized', flush=True)
     except Exception as exc:
