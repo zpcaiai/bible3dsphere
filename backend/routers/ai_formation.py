@@ -184,7 +184,14 @@ def _connection():
     return _state["get_db"]()
 
 
-def _saved_learner_context(cur, tenant_id: str, email: str) -> dict[str, str] | None:
+def _check_age_filter(requested: str | None, saved: str | None) -> None:
+    if requested and saved and requested != saved:
+        raise HTTPException(status_code=403, detail="Requested age band does not match the saved learner context")
+
+
+def _saved_learner_context(
+    cur, tenant_id: str, email: str, *, requested_age_band: str | None = None,
+) -> dict[str, str] | None:
     _lock_learner_context(cur, tenant_id, email, exclusive=False)
     cur.execute(
         "SELECT status,updated_at,COALESCE(payload_json->>'age_band',payload_json->>'ageBand') AS age_band,"
@@ -204,6 +211,11 @@ def _saved_learner_context(cur, tenant_id: str, email: str) -> dict[str, str] | 
     # Record identifiers cannot establish which tied update came last.
     if len(newest) == 2 and row["updated_at"] == newest[1]["updated_at"]:
         raise HTTPException(status_code=409, detail="Stored learner context order requires correction")
+    # A paused context still constrains explicit requests. It cannot grant
+    # access, and an older active row must never take its place.
+    if row["status"] == "paused":
+        _check_age_filter(requested_age_band, row.get("age_band"))
+        return None
     if row["status"] != "active" or not row.get("age_band"):
         return None
     if row["age_alias_conflict"] or (
@@ -221,6 +233,7 @@ def _saved_learner_context(cur, tenant_id: str, email: str) -> dict[str, str] | 
         values = [consent[name] for name in aliases if name in consent]
         if not values or any(value is not True for value in values):
             raise HTTPException(status_code=409, detail="Stored learner consent requires correction")
+    _check_age_filter(requested_age_band, row["age_band"])
     return {"age_band": row["age_band"], "role": row["role"]}
 
 
@@ -616,12 +629,10 @@ def approved_content(
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             _owner(cur, email)
-            context = _saved_learner_context(cur, tenant_id, email)
+            context = _saved_learner_context(cur, tenant_id, email, requested_age_band=age_band)
             stored_age_band = context["age_band"] if context else None
             if not stored_age_band:
                 return {"ok": True, "content": [], "contextRequired": True}
-            if age_band and age_band != stored_age_band:
-                raise HTTPException(status_code=403, detail="Requested age band does not match the saved learner context")
             cur.execute(
                 "SELECT id,batch_id,content_kind,version,content_sha256,authority_level,age_bands_json,content_json,published_at,source_provenance_json "
                 + _PUBLICATION_REVIEW_METADATA
